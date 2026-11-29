@@ -11,7 +11,13 @@
       "run": {
         "addBoard": "実行するボードを追加",
         "runMicropython": "MicroPythonを実行",
-        "run": "実行 (必要に応じて自動コンパイル)"
+        "run": "実行 (必要に応じて自動コンパイル)",
+        "runActiveOnly": "{{name}} のみ実行",
+        "options": "実行オプション",
+        "verifying": "回路を確認中…",
+        "emptyCircuit": "実行するにはボードまたは部品を追加してください",
+        "digitalRunning": "デジタルシミュレーション実行中",
+        "resumeDigital": "デジタルシミュレーションを再開"
       },
       "stop": "停止",
       "reset": "リセット",
@@ -194,7 +200,8 @@
         "rotate": "回転 (R)",
         "copy": "ボードをコピー (Ctrl+C)",
         "paste": "貼り付け (Ctrl+V)"
-      }
+      },
+      "circuitCanvas": "回路キャンバス"
     },
     "componentPicker": {
       "title": "コンポーネントを追加",
@@ -437,7 +444,12 @@
       "appearance": "Appearance",
       "themeDark": "Dark",
       "themeLight": "Light",
-      "themeSystem": "Match system"
+      "themeSystem": "Match system",
+      "cut": "切り取り",
+      "copy": "コピー",
+      "paste": "貼り付け",
+      "find": "検索",
+      "replace": "置換"
     },
     "inspector": {
       "propertiesTab": "プロパティ",
@@ -477,6 +489,7 @@
       "flashingOn": "{{port}} に書き込み中...",
       "success": "{{seconds}} 秒で書き込み完了",
       "compileFailed": "コンパイルに失敗しました。下のエラーを修正して再試行してください。{{error}}",
+      "sourcesChanged": "コンパイル中にスケッチが変更されたため、このビルドは古くなっています。再コンパイルして現在のコードを書き込んでください。",
       "noOutput": "(まだ出力なし)",
       "dontUnplug": "書き込み中はボードを抜かないでください。",
       "startOver": "最初から",

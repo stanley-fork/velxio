@@ -78,8 +78,10 @@ import { BOARD_KIND_FQBN, BOARD_KIND_LABELS, type BoardKind, type LanguageMode }
 import {
   compileBoardForFlash,
   hardwareBuildDiffers,
+  isCompiledProgramStale,
   needsHardwareBuild,
 } from '../utils/boardCompile';
+import { useProjectStore } from '../store/useProjectStore';
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -180,6 +182,68 @@ describe('what the server says of a build', () => {
     // A firmware file loaded by hand, a caller that knows nothing of it.
     store.compileBoardProgram(id, btoa('LOADED.bin'));
     expect(boardOf(id).wifiRewritten).toBeUndefined();
+  });
+});
+
+describe('a build made while the code changed', () => {
+  const project = (id: string) => ({ id, slug: id, ownerUsername: 'u', isPublic: false });
+  afterEach(() => useProjectStore.getState().clearCurrentProject());
+
+  it('is stale when it records the sources it was sent (the toolbar\'s Compile and Run)', () => {
+    const id = useSimulatorStore.getState().addBoard('arduino-uno' as BoardKind, 0, 0);
+    const group = boardOf(id).activeFileGroupId;
+    const file = () => useEditorStore.getState().getGroupFiles(group)[0];
+    const sent = useEditorStore.getState().getGroupFiles(group);
+    // Typed while the build ran:
+    useEditorStore.getState().updateGroupFile(group, file().id, 'void setup(){} void loop(){} // typed');
+    useSimulatorStore.getState().compileBoardProgram(id, ':00000001FF', { sourceFiles: sent });
+    expect(isCompiledProgramStale(boardOf(id))).toBe(true);
+    // A caller that knows nothing of the sources: the live ones stand in.
+    useSimulatorStore.getState().compileBoardProgram(id, ':00000001FF');
+    expect(isCompiledProgramStale(boardOf(id))).toBe(false);
+  });
+
+  it('is kept when the workspace is saved for the first time while it builds', async () => {
+    const id = useSimulatorStore.getState().addBoard('arduino-uno' as BoardKind, 0, 0);
+    useProjectStore.getState().clearCurrentProject();
+    compile.mockImplementation(async () => {
+      useProjectStore.getState().setCurrentProject(project('first-save'));
+      return { success: true, hex_content: ':00000001FF', stdout: '', stderr: '' } as CompileResult;
+    });
+    expect(await compileBoardForFlash(boardOf(id), () => {})).toMatchObject({ ok: true });
+  });
+
+  it('is kept when the same workspace is saved under a new id while it builds', async () => {
+    // Pro saves a copy when the project is not the user's to write.
+    const id = useSimulatorStore.getState().addBoard('arduino-uno' as BoardKind, 0, 0);
+    useProjectStore.getState().setCurrentProject(project('theirs'));
+    compile.mockImplementation(async () => {
+      useProjectStore.getState().setCurrentProject(project('my-copy'));
+      return { success: true, hex_content: ':00000001FF', stdout: '', stderr: '' } as CompileResult;
+    });
+    expect(await compileBoardForFlash(boardOf(id), () => {})).toMatchObject({ ok: true });
+  });
+
+  it('is rejected when another project opens while it builds, even with the same code', async () => {
+    const id = useSimulatorStore.getState().addBoard('arduino-uno' as BoardKind, 0, 0);
+    const board = boardOf(id);
+    const files = useEditorStore.getState().getGroupFiles(board.activeFileGroupId)
+      .map((f) => ({ name: f.name, content: f.content }));
+    compile.mockImplementation(async () => {
+      // Another project: same board id, same sketch. Only the workspace says it is not this one.
+      useSimulatorStore.getState().loadProjectState({
+        boards: [{ ...board, compiledProgram: null }],
+        fileGroups: { [board.activeFileGroupId]: files },
+        components: [],
+        wires: [],
+        activeBoardId: id,
+      });
+      return { success: true, hex_content: ':00000001FF', stdout: '', stderr: '' } as CompileResult;
+    });
+    expect(await compileBoardForFlash(boardOf(id), () => {})).toMatchObject({
+      ok: false,
+      sourcesChanged: true,
+    });
   });
 });
 
@@ -340,10 +404,9 @@ describe('the flash dialog', () => {
   });
 
   it('files its own build under the sources it was made from', async () => {
-    // The code changes while the simulator's build runs; the board's own is
-    // then made from the new code. The flash fails, the user undoes the
-    // edit and tries again: the dialog holds an image of OTHER code, and
-    // must build this one.
+    // Reject the simulator build if the sketch changes while it runs.
+    // Retry with the edited sketch, then undo the edit and retry the failed
+    // upload. The dialog must build again instead of reusing the edited image.
     // Pure ESP-IDF sources, whose simulator build comes first.
     const id = await open('esp32', null, 'espidf');
     const group = boardOf(id).activeFileGroupId;
@@ -351,9 +414,13 @@ describe('the flash dialog', () => {
     const written = file().content;
     const edit = (content: string) =>
       act(async () => useEditorStore.getState().updateGroupFile(group, file().id, content));
+    let editDuringBuild = true;
     compile.mockImplementation(async (files, _fqbn, _project, _onProgress, extras) => {
       const name = `${extras?.forHardware ? 'HARDWARE' : 'SIMULATOR'} of ${files[0].content}`;
-      if (!extras?.forHardware) await edit('EDITED');
+      if (!extras?.forHardware && editDuringBuild) {
+        editDuringBuild = false;
+        await edit('EDITED');
+      }
       return {
         success: true,
         binary_content: name,
@@ -373,6 +440,13 @@ describe('the flash dialog', () => {
     } as WebFlashImpl);
 
     await press();
+    expect(flashed).toEqual([]);
+    expect(boardOf(id).compiledProgram).toBeFalsy();
+    // Its own text, not "Compilation failed: fix the errors below" (there are none).
+    expect(host.textContent).toContain('editor.flash.sourcesChanged');
+    expect(host.textContent).not.toContain('editor.flash.compileFailed');
+
+    await press(/retry/i);
     expect(flashed.map((r) => r.binaryBase64)).toEqual(['HARDWARE of EDITED']);
 
     await edit(written);

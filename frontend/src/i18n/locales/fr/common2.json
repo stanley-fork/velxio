@@ -11,7 +11,13 @@
       "run": {
         "addBoard": "Ajouter une carte à exécuter",
         "runMicropython": "Exécuter MicroPython",
-        "run": "Exécuter (auto-compilation si nécessaire)"
+        "run": "Exécuter (auto-compilation si nécessaire)",
+        "runActiveOnly": "Exécuter uniquement {{name}}",
+        "options": "Options d’exécution",
+        "verifying": "Vérification du circuit…",
+        "emptyCircuit": "Ajoutez une carte ou un composant pour lancer la simulation",
+        "digitalRunning": "Simulation numérique en cours",
+        "resumeDigital": "Reprendre la simulation numérique"
       },
       "stop": "Arrêter",
       "reset": "Réinitialiser",
@@ -194,7 +200,8 @@
         "rotate": "Pivoter (R)",
         "copy": "Copier la carte (Ctrl+C)",
         "paste": "Coller (Ctrl+V)"
-      }
+      },
+      "circuitCanvas": "Zone du circuit"
     },
     "componentPicker": {
       "title": "Ajouter un composant",
@@ -437,7 +444,12 @@
       "appearance": "Appearance",
       "themeDark": "Dark",
       "themeLight": "Light",
-      "themeSystem": "Match system"
+      "themeSystem": "Match system",
+      "cut": "Couper",
+      "copy": "Copier",
+      "paste": "Coller",
+      "find": "Rechercher",
+      "replace": "Remplacer"
     },
     "inspector": {
       "propertiesTab": "Propriétés",
@@ -477,6 +489,7 @@
       "flashingOn": "Flash sur {{port}}...",
       "success": "Flash réussi en {{seconds}} s",
       "compileFailed": "La compilation a échoué : corrigez les erreurs ci-dessous et réessayez. {{error}}",
+      "sourcesChanged": "Le sketch a changé pendant la compilation : ce build est donc périmé. Recompilez pour flasher le code actuel.",
       "noOutput": "(pas encore de sortie)",
       "dontUnplug": "Ne débranchez pas la carte pendant le flash.",
       "startOver": "Recommencer",
