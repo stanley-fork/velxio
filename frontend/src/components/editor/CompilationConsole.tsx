@@ -44,6 +44,10 @@ interface CompilationConsoleProps {
   onClose: () => void;
   logs: CompilationLog[];
   onClear: () => void;
+  /** Room to leave under the last line for something fixed over the
+   *  console's bottom edge: the editor's account box when the file explorer
+   *  is hidden (velxio/velxio-prod#298). */
+  bottomInset?: number;
 }
 
 // Memoized: the console lives inside EditorPage, which re-renders on every
@@ -54,6 +58,7 @@ export const CompilationConsole: React.FC<CompilationConsoleProps> = React.memo(
   onClose,
   logs,
   onClear,
+  bottomInset = 0,
 }) => {
   const { t } = useTranslation();
   const outputRef = useRef<HTMLDivElement>(null);
@@ -67,26 +72,16 @@ export const CompilationConsole: React.FC<CompilationConsoleProps> = React.memo(
     }
   }, [logs, autoscroll]);
 
-  // Auto-switch to "Errors" filter when a new batch of logs arrives with
-  // errors — but reset to "all" the moment a fresh compile clears/shrinks
-  // the log. Without that reset the 'errors' filter was sticky: after one
-  // failing compile, every later SUCCESSFUL compile (info/success lines
-  // only) was filtered out and the console looked empty while the sim
-  // started. (Reported: "output doesn't refresh after the first compile,
-  // unless there's an error".)
+  // The filter stays where the reader put it: errors are red and counted in
+  // the header, so a new error no longer flips it to Errors, which hid the
+  // warnings beside it (practice 23.2: the pin 10 warning next to the pin 9
+  // error; velxio/velxio-prod#281). A fresh compile, which clears or shrinks
+  // the log, still drops a filter picked by hand, so its lines are visible
+  // ("output doesn't refresh after the first compile, unless there's an
+  // error").
   useEffect(() => {
-    if (logs.length < prevLogsLenRef.current) {
-      // A clear() or reset shrank the list — treat it as a brand-new
-      // compile and drop any sticky filter so the next batch is visible.
-      prevLogsLenRef.current = logs.length;
-      setFilter('all');
-      return;
-    }
-    if (logs.length === prevLogsLenRef.current) return;
-    const newLogs = logs.slice(prevLogsLenRef.current);
+    if (logs.length < prevLogsLenRef.current) setFilter('all');
     prevLogsLenRef.current = logs.length;
-    const hasNewErrors = newLogs.some((l) => l.type === 'error');
-    if (hasNewErrors) setFilter('errors');
   }, [logs]);
 
   const filteredLogs = logs.filter((log) => {
@@ -195,7 +190,11 @@ export const CompilationConsole: React.FC<CompilationConsoleProps> = React.memo(
       </div>
 
       {/* Output content — grouped into a section per board/chip target. */}
-      <div ref={outputRef} style={styles.output}>
+      <div
+        ref={outputRef}
+        data-console-output=""
+        style={bottomInset > 0 ? { ...styles.output, paddingBottom: 4 + bottomInset } : styles.output}
+      >
         {filteredLogs.length === 0 ? (
           <div style={styles.emptyState}>{t('editor.console.empty')}</div>
         ) : (
@@ -209,7 +208,9 @@ export const CompilationConsole: React.FC<CompilationConsoleProps> = React.memo(
                     {statusGlyph(groupStatus(group.entries))}
                   </span>
                   <span style={styles.targetLabel}>{group.target.label}</span>
-                  <span style={styles.targetKind}>{group.target.kind}</span>
+                  {group.target.kind !== 'check' && (
+                    <span style={styles.targetKind}>{group.target.kind}</span>
+                  )}
                 </div>
                 <div style={styles.targetBody}>
                   {group.entries.map(({ log, index }) => (
@@ -283,7 +284,7 @@ function logColor(type: CompilationLog['type']): string {
     case 'warning':
       return 'var(--color-feedback-warning)';
     case 'success':
-      return '#66bb6a';
+      return 'var(--color-console-success)';
     case 'core-install':
       return '#4fc3f7';
     default:
@@ -434,7 +435,9 @@ const styles: Record<string, React.CSSProperties> = {
     display: 'flex',
     gap: 8,
     whiteSpace: 'pre-wrap' as const,
-    wordBreak: 'break-all' as const,
+    // Break between words; inside one only when it does not fit on a line of
+    // its own (break-all cut "pro / perties", velxio/velxio-prod#294).
+    overflowWrap: 'anywhere' as const,
   },
   timestamp: {
     color: 'var(--wb-8)',

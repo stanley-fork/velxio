@@ -66,7 +66,9 @@ import {
   collectComponentObstacles,
   collectComponentRects,
   collectWireSegments,
+  endpointKeepOut,
 } from '../utils/wireAutoRoute';
+import { readPinInfo } from '../utils/readPinInfo';
 import { isBreadboard } from '../utils/breadboardNets';
 import { isBoardSeated } from '../utils/socketSnap';
 import { computeSeating, SEAT_TOLERANCE } from '../utils/breadboardSnap';
@@ -1014,6 +1016,7 @@ function makeLedcDutyHandler(boardId: string) {
     // all of them — each gets its own update.
     for (const pin of router.pinsForSignal(signalId)) {
       applyPinPwm(boardPm, pin, duty.duty_pct, duty.freq_hz);
+      scopePinPwm(boardId, boardPm, pin, duty.duty_pct, duty.freq_hz);
     }
   };
 }
@@ -1022,8 +1025,27 @@ function makeLedcDutyHandler(boardId: string) {
 function makePinPwmHandler(boardId: string) {
   return (pwm: { gpio: number; duty_pct: number; freq_hz?: number }) => {
     const boardPm = pinManagerMap.get(boardId);
-    if (boardPm) applyPinPwm(boardPm, pwm.gpio, pwm.duty_pct, pwm.freq_hz);
+    if (!boardPm) return;
+    applyPinPwm(boardPm, pwm.gpio, pwm.duty_pct, pwm.freq_hz);
+    scopePinPwm(boardId, boardPm, pwm.gpio, pwm.duty_pct, pwm.freq_hz);
   };
+}
+
+/**
+ * The PWM on a pin, to the scope channels that watch it: an LEDC pin moves no
+ * GPIO edge, and its row stayed flat at the pin's last GPIO level, at 100 %
+ * duty too (velxio/velxio-prod#302). Stamped on the board's scope clock, as
+ * its edges are. The frequency is the one the engine gave, else the last
+ * one the pin had.
+ */
+function scopePinPwm(boardId: string, pm: PinManager, pin: number, dutyPct: number, freqHz?: number): void {
+  const osc = useOscilloscopeStore.getState();
+  if (!osc.running) return;
+  if (!osc.channels.some((c) => c.kind === 'digital' && c.boardId === boardId && c.pin === pin)) return;
+  const timeMs = boardScopeClockMs(boardId);
+  if (timeMs === null) return;
+  const freq = freqHz && freqHz > 0 ? freqHz : pm.getPwmFreq(pin);
+  osc.pushPinPwm(boardId, pin, Math.min(100, Math.max(0, dutyPct)) / 100, freq > 0 ? freq : 0, timeMs);
 }
 
 /** The one place a PWM observation reaches a pin, whichever path it came by. */
@@ -5601,6 +5623,10 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       set((state) => ({
         // Ensure every wire has waypoints (backwards-compatible with saved projects)
         wires: wires.map((w) => ({ waypoints: [], ...w })),
+        // The next project's w3 is another wire under the same id: a wire
+        // selected on the canvas going away is not selected in the new one
+        // (velxio/velxio-prod#280).
+        selectedWireId: null,
         // Bulk replacement clears history for the same reason as setComponents.
         history: [],
         historyIndex: -1,
@@ -5911,6 +5937,27 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           if (basis === ADOPT_ENDS && pinned.has(w.id)) routedFrom.set(w.id, endsKey(w));
           if (basis === ADOPT_ENDS || basis === endsKey(w)) kept.add(w.id);
         }
+        // Every pin of a part, where the canvas draws it: the router keeps
+        // off the pins of the parts at a wire's ends but the one it leaves
+        // from (velxio/velxio-prod#292). Read once per part per pass.
+        const pinsById = new Map<string, Array<{ x: number; y: number }>>();
+        const pinsOf = (id: string | undefined): Array<{ x: number; y: number }> => {
+          if (!id || typeof document === 'undefined') return [];
+          const held = pinsById.get(id);
+          if (held) return held;
+          const pins: Array<{ x: number; y: number }> = [];
+          const comp = state.components.find((c) => c.id === id);
+          const info = comp ? readPinInfo(document.getElementById(id)) : undefined;
+          if (comp && info) {
+            const rotation = Number(comp.properties?.rotation) || 0;
+            for (const pin of info) {
+              const pos = calculatePinPosition(id, pin.name, comp.x + 6, comp.y + 6, rotation);
+              if (pos) pins.push(pos);
+            }
+          }
+          pinsById.set(id, pins);
+          return pins;
+        };
         for (let i = 0; i < updatedWires.length; i++) {
           const wire = updatedWires[i];
           if (!wire.autoRouted || wire.bb || !pinned.has(wire.id) || kept.has(wire.id)) continue;
@@ -5919,9 +5966,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           // of the body blocked. Left out, routes ran along a resistor over
           // its bands and across a meter's face (velxio/velxio-prod#268).
           const rects = rectsById.map((r) => r.rect);
+          const start = { x: wire.start.x, y: wire.start.y };
+          const end = { x: wire.end.x, y: wire.end.y };
           const routed = routeAroundObstacles(
-            { x: wire.start.x, y: wire.start.y },
-            { x: wire.end.x, y: wire.end.y },
+            start,
+            end,
             rects,
             collectWireSegments(
               updatedWires.filter(
@@ -5929,6 +5978,16 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
               ),
               wire.id,
             ),
+            {
+              keepOut: endpointKeepOut(
+                [...pinsOf(wire.start.componentId), ...pinsOf(wire.end.componentId)],
+                start,
+                end,
+              ),
+              endParts: rectsById
+                .filter((r) => r.id === wire.start.componentId || r.id === wire.end.componentId)
+                .map((r) => r.rect),
+            },
           );
           // routed === null means the PREVIEW elbow (longer-axis-first) is
           // clear — so that exact elbow must be materialised. Storing []
@@ -6061,10 +6120,15 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       };
       let removedWires: Wire[] = [];
       let seatedBoards: SeatSnapshot[] = [];
+      // A burnt part leaves the burnt set with it (a part placed later under
+      // the same id is a new one, as in removeComponent), and undo gives the
+      // same part back still burnt.
+      let wasBurnt = false;
       get().pushCommand({
         description: `Remove ${removed.metadataId}`,
         execute: () => {
           const now = get();
+          wasBurnt = now.burntComponents.has(id);
           // Capture wires that will be cascaded too — undo must restore both
           // the component AND its wires together.
           removedWires = now.wires.filter(
@@ -6085,6 +6149,9 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           set((s) => ({
             components: s.components.filter((c) => c.id !== id),
             wires: s.wires.filter((w) => w.start.componentId !== id && w.end.componentId !== id),
+            ...(wasBurnt
+              ? { burntComponents: new Set([...s.burntComponents].filter((b) => b !== id)) }
+              : {}),
             ...(seatedBoards.length > 0
               ? {
                   boards: s.boards.map((b) =>
@@ -6128,6 +6195,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           set((s) => ({
             components: [...s.components, removed],
             wires: [...s.wires, ...wiresBack],
+            ...(wasBurnt ? { burntComponents: new Set(s.burntComponents).add(id) } : {}),
             ...(restorable.size > 0
               ? {
                   boards: s.boards.map((b) => {

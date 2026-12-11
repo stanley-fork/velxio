@@ -985,16 +985,19 @@ export async function verifyCircuit(
         supplyV = nominalOnNets(reachable);
       }
       if (supplyV === undefined) continue; // unpowered coil — Rule A covers it
-      const coilField = relay.voltageField ? ` (${relay.voltageField} = ${coilV})` : '';
+      // Where to change it, named as the inspector names it ("Coil voltage
+      // (V)"), not by the stored property (velxio/velxio-prod#291).
+      const coilField = relay.voltageField ? ' (its Coil voltage property)' : '';
       // The contacts close only ABOVE the pull-in voltage (SW: v > Vt + Vh).
       if (supplyV <= coilV * RELAY_PULL_IN_FRACTION) {
         const pct = Math.round(RELAY_PULL_IN_FRACTION * 100);
+        const supplyText = formatVoltsAgainst(supplyV, coilV * RELAY_PULL_IN_FRACTION);
         warnings.push({
           severity: 'warning',
           code: 'voltage-mismatch',
           componentId: comp.id,
           metric: supplyV,
-          message: `Relay ${comp.id} has a ${formatVolts(coilV)} coil${coilField} but its coil is fed from a ${formatVolts(supplyV)} supply — at or under ${pct}% of its rating (${formatQuantity(coilV * RELAY_PULL_IN_FRACTION, 'V')}), its must-operate voltage: a real relay is not guaranteed to pull in below it, and the simulated one does not. Use a relay with a ${formatVolts(supplyV)} coil, or feed the coil ${formatVolts(coilV)}.`,
+          message: `Relay ${comp.id} has a ${formatVolts(coilV)} coil${coilField} but its coil is fed from a ${supplyText} supply — at or under ${pct}% of its rating (${formatQuantity(coilV * RELAY_PULL_IN_FRACTION, 'V')}), its must-operate voltage: a real relay is not guaranteed to pull in below it, and the simulated one does not. Use a relay with a ${supplyText} coil, or feed the coil ${formatVolts(coilV)}.`,
         });
       } else if (supplyV > coilV * 1.5) {
         warnings.push({
@@ -1060,6 +1063,32 @@ export async function verifyCircuit(
   }
 
   const branchCurrents = solve.branchCurrents;
+
+  // A voltmeter's input (10 MΩ) is a path too: across an open switch it feeds
+  // the LED behind it ~0.6 µA, which reads as starved although the LED is off
+  // on purpose (velxio/velxio-prod#286). When an LED looks starved and the
+  // circuit has a voltmeter, the circuit is solved once more with the
+  // voltmeters' inputs opened (1 TΩ, so no net is left floating); a current
+  // that then falls under ledOffAmps came through the instrument.
+  const voltmeterInput = /^(R_\S+_vmR \S+ \S+) 10Meg$/gm;
+  let solvedWithoutInstruments: Promise<Record<string, number> | null> | undefined;
+  const fedByAnInstrument = async (key: string): Promise<boolean> => {
+    if (!/^R_\S+_vmR \S+ \S+ 10Meg$/m.test(netlist)) return false;
+    solvedWithoutInstruments ??= runSpice(netlist.replace(voltmeterInput, '$1 1T')).then(
+      (cooked) => {
+        const currents: Record<string, number> = {};
+        for (const name of cooked.variableNames) {
+          if (!name.startsWith('i(')) continue;
+          const v = cooked.dcValue(name);
+          if (Number.isFinite(v)) currents[name.slice(2, -1)] = v;
+        }
+        return currents;
+      },
+      () => null,
+    );
+    const without = (await solvedWithoutInstruments)?.[key];
+    return without !== undefined && Math.abs(without) < config.ledOffAmps;
+  };
 
   // ── What a moving source does over its window ─────────────────────────
   // The checks below read an operating point: the circuit at t = 0, where a
@@ -1239,7 +1268,7 @@ export async function verifyCircuit(
               : ''),
           metric: bias,
         });
-      } else if (forward >= config.ledOffAmps) {
+      } else if (forward >= config.ledOffAmps && !(await fedByAnInstrument(senseBranchKey(led.id)))) {
         warnings.push({
           severity: 'warning',
           code: 'led-no-current',
@@ -1289,7 +1318,12 @@ export async function verifyCircuit(
               : `${what} is carrying ${formatAmps(i)} — above its 20 mA absolute maximum. Add or increase its series resistor.`,
           metric: i,
         });
-      } else if (!commonAnode && i >= config.ledOffAmps && i < config.ledMinAmps) {
+      } else if (
+        !commonAnode &&
+        i >= config.ledOffAmps &&
+        i < config.ledMinAmps &&
+        !(await fedByAnInstrument(key))
+      ) {
         // As for a single LED (velxio/velxio-prod#134): below ledOffAmps the
         // colour is held off on purpose (an open contact, an off transistor)
         // and conducts leakage only; between the two it is starved.
@@ -1764,6 +1798,17 @@ function formatVolts(v: number): string {
   if (v >= 1) return `${v.toFixed(1)} V`;
   if (v >= 1e-3) return `${(v * 1e3).toFixed(0)} mV`;
   return `${v.toExponential(2)} V`;
+}
+
+/** A voltage next to the limit it is compared with: two decimals when one
+ *  would land on or across that limit, so 3.75 V against a 3.75 V limit does
+ *  not read "3.8 V", as if it were above it (velxio/velxio-prod#279, like the
+ *  GPIO check's #261). */
+function formatVoltsAgainst(v: number, limit: number): string {
+  if (v < 1) return formatVolts(v);
+  const shown = Number(v.toFixed(1));
+  const crosses = (v <= limit) !== (shown <= limit) || shown === Number(limit.toFixed(1));
+  return crosses && v.toFixed(2) !== v.toFixed(1) + '0' ? `${v.toFixed(2)} V` : formatVolts(v);
 }
 
 function formatPower(w: number): string {

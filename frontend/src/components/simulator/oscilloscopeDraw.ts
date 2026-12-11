@@ -195,11 +195,22 @@ export function drawWaveform(
   const HIGH_Y = Math.round(height * 0.15);
   const LOW_Y = Math.round(height * 0.85);
 
+  // A sample with `pwm` holds a wave until the next sample (OscSample.pwm,
+  // velxio/velxio-prod#302): its level at `t`, from the phase it rose at.
+  const levelAt = (smp: OscSample, t: number): boolean => {
+    if (!smp.pwm || !(smp.pwm.freqHz > 0)) return smp.state;
+    const period = 1000 / smp.pwm.freqHz;
+    const phase = (((t - smp.timeMs) % period) + period) % period;
+    return phase < smp.pwm.duty * period;
+  };
+
   let initState = false;
   let known = false;
+  let inForce: OscSample | null = null;
   for (let i = samples.length - 1; i >= 0; i--) {
     if (samples[i]!.timeMs <= windowStartMs) {
-      initState = samples[i]!.state;
+      inForce = samples[i]!;
+      initState = levelAt(inForce, windowStartMs);
       known = true;
       break;
     }
@@ -219,22 +230,66 @@ export function drawWaveform(
   ctx.lineWidth = 1.5;
   ctx.beginPath();
 
-  let currentY = initState ? HIGH_Y : LOW_Y;
-  ctx.moveTo(startX, currentY);
+  const xOf = (t: number) => Math.max(0, Math.min(width, toX(t)));
+  let penY = initState ? HIGH_Y : LOW_Y;
+  ctx.moveTo(startX, penY);
+  /** An edge at x: along the current level to x, then up or down. */
+  const edge = (x: number, y: number) => {
+    if (y === penY) return;
+    ctx.lineTo(x, penY);
+    ctx.lineTo(x, y);
+    penY = y;
+  };
+  // A PWM wave whose period is under this many pixels is drawn as the band
+  // a scope shows at that time base, not as pulses that merge.
+  const MIN_PERIOD_PX = 3;
+  const bands: Array<[number, number]> = [];
+  /** The row from t0 to t1, with `smp` the sample in force (null: initState). */
+  const stretch = (smp: OscSample | null, t0: number, t1: number) => {
+    const x0 = xOf(t0);
+    const x1 = xOf(t1);
+    const pwm = smp?.pwm;
+    const periodMs = pwm && pwm.freqHz > 0 ? 1000 / pwm.freqHz : 0;
+    if (!smp || !pwm) {
+      edge(x0, (smp ? smp.state : initState) ? HIGH_Y : LOW_Y);
+    } else if ((periodMs / windowMs) * width < MIN_PERIOD_PX) {
+      edge(x0, LOW_Y);
+      if (x1 > x0) bands.push([x0, x1]);
+    } else {
+      edge(x0, levelAt(smp, t0) ? HIGH_Y : LOW_Y);
+      const highMs = pwm.duty * periodMs;
+      for (let k = Math.floor((t0 - smp.timeMs) / periodMs); ; k++) {
+        const rise = smp.timeMs + k * periodMs;
+        if (rise >= t1) break;
+        if (rise > t0) edge(xOf(rise), HIGH_Y);
+        const fall = rise + highMs;
+        if (fall > t0 && fall < t1) edge(xOf(fall), LOW_Y);
+      }
+    }
+    ctx.lineTo(x1, penY);
+  };
 
+  let fromMs = known ? windowStartMs : samples[0]!.timeMs;
   for (const s of samples) {
     if (s.timeMs < windowStartMs) continue;
     if (s.timeMs > windowEndMs) break;
-
-    const x = Math.max(0, Math.min(width, toX(s.timeMs)));
-    const nextY = s.state ? HIGH_Y : LOW_Y;
-    ctx.lineTo(x, currentY);
-    ctx.lineTo(x, nextY);
-    currentY = nextY;
+    stretch(inForce, fromMs, s.timeMs);
+    inForce = s;
+    fromMs = s.timeMs;
   }
-
-  ctx.lineTo(width, currentY);
+  stretch(inForce, fromMs, windowEndMs);
   ctx.stroke();
+
+  for (const [x0, x1] of bands) {
+    ctx.globalAlpha = 0.35;
+    ctx.fillStyle = color;
+    ctx.fillRect(x0, HIGH_Y, x1 - x0, LOW_Y - HIGH_Y);
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.moveTo(x0, HIGH_Y);
+    ctx.lineTo(x1, HIGH_Y);
+    ctx.stroke();
+  }
 
   ctx.fillStyle = color;
   ctx.font = '9px monospace';
@@ -290,12 +345,19 @@ export function drawAnalogWaveform(
   // for a generator, 20 ms for a circuit that is only DC. On a longer time
   // base the rest of the screen is not a flat line at 0 V, it is "no data"
   // (velxio/velxio-prod#196).
+  // Samples are in time order: the capture's ends are its first and last
+  // samples that carry volts.
   let firstMs = Infinity;
   let lastMs = -Infinity;
   for (const smp of samples) {
     if (smp.volts === undefined) continue;
-    if (smp.timeMs < firstMs) firstMs = smp.timeMs;
-    if (smp.timeMs > lastMs) lastMs = smp.timeMs;
+    firstMs = smp.timeMs;
+    break;
+  }
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (samples[i]!.volts === undefined) continue;
+    lastMs = samples[i]!.timeMs;
+    break;
   }
   if (firstMs <= lastMs) {
     drawNoData(ctx, size, chrome, 0, toX(firstMs), noDataLabel);
@@ -341,11 +403,7 @@ export function drawAnalogWaveform(
       if (yB !== yA) ctx.lineTo(col, yB);
     };
 
-    for (const smp of samples) {
-      if (smp.volts === undefined) continue;
-      if (smp.timeMs < windowStartMs || smp.timeMs > windowEndMs) continue;
-      const v = smp.volts - shiftV;
-      const x = Math.round(Math.max(0, Math.min(width, toX(smp.timeMs))));
+    const addPoint = (x: number, v: number) => {
       if (x !== col) {
         flushColumn();
         col = x;
@@ -355,7 +413,41 @@ export function drawAnalogWaveform(
         if (v < colMin) colMin = v;
         if (v > colMax) colMax = v;
       }
+    };
+    // The volts the trace has at `t`, between the samples around it: a
+    // window that starts or ends between two samples draws the trace in
+    // from its left edge and out to its right one. It began at the first
+    // sample inside the window, a third of the way in on a 1 ms window over
+    // a sparse capture (velxio/velxio-prod#304).
+    const at = (a: OscSample, b: OscSample, t: number): number => {
+      const span = b.timeMs - a.timeMs;
+      const f = span > 0 ? (t - a.timeMs) / span : 0;
+      return a.volts! + (b.volts! - a.volts!) * f - shiftV;
+    };
+    // First sample at or after the window's start (samples are in time order).
+    let lo = 0;
+    let hi = samples.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (samples[mid]!.timeMs < windowStartMs) lo = mid + 1;
+      else hi = mid;
     }
+    const before = lo > 0 ? samples[lo - 1] : undefined;
+    const firstIn = samples[lo];
+    if (before?.volts !== undefined && firstIn?.volts !== undefined) {
+      addPoint(0, at(before, firstIn, windowStartMs));
+    }
+    let last: OscSample | undefined = before?.volts !== undefined ? before : undefined;
+    let i = lo;
+    for (; i < samples.length; i++) {
+      const smp = samples[i]!;
+      if (smp.timeMs > windowEndMs) break;
+      if (smp.volts === undefined) continue;
+      addPoint(Math.round(Math.max(0, Math.min(width, toX(smp.timeMs)))), smp.volts - shiftV);
+      last = smp;
+    }
+    const after = samples[i];
+    if (last && after?.volts !== undefined) addPoint(Math.round(width), at(last, after, windowEndMs));
     flushColumn();
     if (started) ctx.stroke();
   }
