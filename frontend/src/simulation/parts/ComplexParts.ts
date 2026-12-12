@@ -12,7 +12,8 @@ import { PartSimulationRegistry } from './PartSimulationRegistry';
 import { attachSpiDevice } from '../buses';
 import type { AnySimulator, PartSimulationLogic } from './PartSimulationRegistry';
 import { RP2040Simulator } from '../RP2040Simulator';
-import { getADC, setAdcVoltage, emitPropertyChange, elementNumber, analogRailVolts } from './partUtils';
+import { getADC, setAdcVoltage, emitPropertyChange, elementNumber, analogRailVolts, guestMillis } from './partUtils';
+import { traceDetailed } from '../PinTrace';
 import { solveFeedsAdcPad } from '../spice/solveFedAdcPads';
 import { registerSensorUpdate, unregisterSensorUpdate } from '../SensorUpdateRegistry';
 import { LOG_SLIDER_STEPS, logSliderToValue } from '../sensorControlConfig';
@@ -21,6 +22,7 @@ import { RGB_LED_CHANNELS, rgbLedCommon, rgbLedSenseKey } from '../rgbLed';
 import { reportLedBurnout, reportLedFault, solvedBranchAmps, solvedLedBranch } from './ledBranch';
 import { BUZZER_SOUND_A, BUZZER_TONE_HZ, buzzerSenseSource } from '../benchParts';
 import { branchKey } from '../spice/branchKey';
+import { isAuxRailNet } from '../spice/boardPinGroups';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -774,16 +776,39 @@ PartSimulationRegistry.register('servo', {
  * Prescaler detected from TCCR2B[2:0] bits.
  * Activates when duty cycle > 0 (pin is driven HIGH).
  */
+/** What a pin held HIGH plays, and the first cycles of a tone whose pitch no timer says. */
+const BUZZER_STEADY_HZ = 440;
+/** Two rising edges further apart than this are not a pitch: 20 Hz. */
+const BUZZER_LONGEST_PERIOD_MS = 50;
+/** How long a pin rests before the note it was playing is over: more than half that period. */
+const BUZZER_REST_MS = 30;
+/** The same where the pin's edges are not timed one by one (see edgesAreTimed):
+ *  a dozen publish windows of the solve, each of which may land on a rest. */
+const BUZZER_COARSE_REST_MS = 400;
+
 PartSimulationRegistry.register('buzzer', {
   attachEvents: (element, avrSimulator, getArduinoPinHelper, componentId, getPinResolver) => {
-    const pinSIG =
-      getArduinoPinHelper('1') ?? getArduinoPinHelper('+') ?? getArduinoPinHelper('POS');
+    // The lead the board pin is on: lead 1 when a pin reaches it, as the part
+    // always looked, and otherwise lead 2 when lead 1 is on a rail. The
+    // element's leads are 1 (black) and 2 (red), and the usual wiring puts the
+    // red one on the pin and the black one on GND. Asking lead 1 alone, the
+    // part followed GND there ("pin -1") and never sounded: 2,132 of the 3,769
+    // saved buzzers beside a board were wired that way (2026-12-12), and the
+    // classroom examples are too. With lead 1 in the air the circuit is open
+    // and the buzzer is silent, as it was.
+    const lead1 = getArduinoPinHelper('1');
+    const onLead2 = lead1 !== null && lead1 < 0 && (getArduinoPinHelper('2') ?? -1) >= 0;
+    const pinSIG = onLead2
+      ? getArduinoPinHelper('2')
+      : lead1 ?? getArduinoPinHelper('+') ?? getArduinoPinHelper('POS');
     const pinManager = (avrSimulator as any).pinManager;
     // PWM tracking still needs the integer pin number; resolver doesn't
     // expose duty. The HIGH/LOW path migrates to PinResolver below.
     const useResolver = typeof getPinResolver === 'function';
     const sigResolver = useResolver
-      ? getPinResolver!('1') ?? getPinResolver!('+') ?? getPinResolver!('POS')
+      ? onLead2
+        ? getPinResolver!('2')
+        : getPinResolver!('1') ?? getPinResolver!('+') ?? getPinResolver!('POS')
       : null;
 
     let audioCtx: AudioContext | null = null;
@@ -996,11 +1021,100 @@ PartSimulationRegistry.register('buzzer', {
     // circuit's, or on for ever where the circuit had none to stop.
     const onBench = () => useSimulatorStore.getState().boards.length === 0;
 
+    // ── A pin that drives the buzzer with plain levels ───────────────────
+    // tone() on most pins, delayMicroseconds() by hand, digitalWrite() on an
+    // alarm. The buzzer plays while the pin puts a voltage across it: a pin
+    // that keeps switching plays its own pitch, one held there plays a steady
+    // note, and one that rests ends it. The note used to start at the first
+    // HIGH and nothing ended it, noTone() and digitalWrite(LOW) included, and
+    // a second tone() at another pitch was not heard while it played.
+    /** The board's own time, ms, or the wall's where it has none to read. */
+    const simMs = (): number => guestMillis(avrSimulator) ?? performance.now();
+    // Whether the pin's edges reach here one by one, on the board's clock.
+    // They do not on a board whose clock is in another process (a backend
+    // QEMU, an STM32: edges come in bursts over a socket, timed by the wall),
+    // nor through a transistor, where the lead's level is read off the solve
+    // once per publish window, wherever the pin happens to be. There a pitch
+    // cannot be measured, and half a period cannot be told from a rest by
+    // 30 ms: the note keeps the steady pitch it always had, and ends only
+    // after the pin has rested for BUZZER_COARSE_REST_MS (review of
+    // 2026-12-12: through a 2N2222 a tone() was cut into four notes, and on an
+    // STM32 it stuttered).
+    const edgesAreTimed = (): boolean => {
+      if (guestMillis(avrSimulator) === null) return false;
+      try {
+        return !traceDetailed(useSimulatorStore.getState(), componentId, onLead2 ? '2' : '1', 0).crossedActiveDevice;
+      } catch {
+        return false;
+      }
+    };
+    const timed = edgesAreTimed();
+    const restMs = timed ? BUZZER_REST_MS : BUZZER_COARSE_REST_MS;
+    /** True when the other lead is on a supply: then it is a LOW pin that puts
+     *  the voltage across the buzzer. */
+    const sinksToPin = (): boolean => {
+      const net = useElectricalStore.getState().pinNetMap.get(`${componentId}:${onLead2 ? '1' : '2'}`);
+      return net !== undefined && (net === 'vcc_rail' || isAuxRailNet(net));
+    };
+    /** Timer2's pitch: what AVR tone() plays. Without tone() the timer still
+     *  runs, far over what anyone hears. */
+    const timerHz = (): number => {
+      const cpu = (avrSimulator as any).cpu;
+      const hz = cpu ? getFrequency(cpu) : BUZZER_STEADY_HZ;
+      return hz > 12000 ? BUZZER_STEADY_HZ : Math.max(20, hz);
+    };
+    let noteHz = 0;
+    let riseMs: number | null = null; // the last rising edge
+    let period = 0; // the period before it
+    let agreeing = 0; // periods in a row that agree
+    let restSince: number | null = null; // when the pin came to rest, null while it drives
+    let restTimer: ReturnType<typeof setTimeout> | null = null;
+    const cancelRest = () => {
+      if (restTimer !== null) clearTimeout(restTimer);
+      restTimer = null;
+    };
+    const note = (hz: number) => {
+      noteHz = hz;
+      startTone(Math.min(20000, hz));
+    };
+    // Half a period of a tone, or its end? Asked on the wall clock, one timer
+    // for however many edges come, and answered on the board's: a simulation
+    // slower than real time may still be in the middle of its half period.
+    const rest = () => {
+      restTimer = null;
+      // A note the PWM path took over is its own to end.
+      if (restSince === null || !isSounding || pwmActive) return;
+      if (simMs() - restSince < restMs) restTimer = setTimeout(rest, restMs / 2);
+      else stopTone();
+    };
+    const onLevel = (high: boolean) => {
+      if (onBench()) return;
+      if (pwmActive) return; // PWM-driven: the duty handler owns audio
+      const now = simMs();
+      if (high !== sinksToPin()) {
+        restSince = null;
+        const t = riseMs === null ? 0 : now - riseMs;
+        riseMs = now;
+        // A pitch is three periods in a row that agree: one that wanders (a
+        // loop that also prints) keeps the note it has.
+        agreeing =
+          timed && t > 0 && t <= BUZZER_LONGEST_PERIOD_MS && Math.abs(t - period) <= 0.02 * t ? agreeing + 1 : 0;
+        period = t;
+        if (!isSounding) note(timerHz());
+        else if (agreeing >= 2 && Math.abs(1000 / t / noteHz - 1) > 0.03) note(1000 / t);
+        return;
+      }
+      restSince = now;
+      if (isSounding && restTimer === null) restTimer = setTimeout(rest, restMs);
+    };
+    unsubscribers.push(cancelRest);
+
     if (pinSIG !== null && pinManager) {
       unsubscribers.push(
         pinManager.onPwmChange(pinSIG, (_: number, dc: number, timeMs?: number) => {
           if (onBench()) return;
           pwmActive = true;
+          cancelRest();
           const cpu = (avrSimulator as any).cpu;
           if (dc > 0) {
             const freq = cpu ? getFrequency(cpu) : 440;
@@ -1017,31 +1131,9 @@ PartSimulationRegistry.register('buzzer', {
       // the real collector voltage and threshold-converts via the board
       // logic family.
       if (sigResolver) {
-        unsubscribers.push(
-          sigResolver.onChange((state) => {
-            if (onBench()) return;
-            if (pwmActive) return; // PWM-driven: the duty handler owns audio
-            if (!isSounding && state === 'HIGH') {
-              const cpu = (avrSimulator as any).cpu;
-              const freq = cpu ? getFrequency(cpu) : 440;
-              startTone(Math.max(20, Math.min(20000, freq)));
-            }
-            // tone() produces a square wave — don't stop on every LOW;
-            // stop only when duty drops to 0 via onPwmChange.
-          }),
-        );
+        unsubscribers.push(sigResolver.onChange((state) => onLevel(state === 'HIGH')));
       } else {
-        unsubscribers.push(
-          pinManager.onPinChange(pinSIG, (_: number, state: boolean) => {
-            if (onBench()) return;
-            if (pwmActive) return; // PWM-driven: the duty handler owns audio
-            if (!isSounding && state) {
-              const cpu = (avrSimulator as any).cpu;
-              const freq = cpu ? getFrequency(cpu) : 440;
-              startTone(Math.max(20, Math.min(20000, freq)));
-            }
-          }),
-        );
+        unsubscribers.push(pinManager.onPinChange(pinSIG, (_: number, state: boolean) => onLevel(state)));
       }
     }
 
