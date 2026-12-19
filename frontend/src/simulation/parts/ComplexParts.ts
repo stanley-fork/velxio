@@ -630,9 +630,13 @@ PartSimulationRegistry.register('servo', {
       });
     }
 
-    // ── ESP32 path: subscribe to LEDC PWM duty updates via PinManager ──
-    // Esp32BridgeShim has pinManager but getCurrentCycles() returns -1
-    // (no local CPU cycle counter — QEMU runs on the backend).
+    // ── A board behind a bridge (ESP32, STM32): its PWM, or its edges ──
+    // Esp32BridgeShim has pinManager but getCurrentCycles() returns -1. The
+    // PWM a peripheral makes is told as a duty and moves no edge (LEDC); a
+    // pulse the sketch makes itself, from a timer's interrupt (the STM32's
+    // Servo library) or a loop, is edges only, timed on the guest's clock
+    // where the engine runs in the browser. A pad whose PWM is on is read
+    // from it alone: an engine may play its edges as well.
     if (pinSIG !== null && !(avrSimulator instanceof RP2040Simulator)) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const pinManager = (avrSimulator as any).pinManager as
@@ -650,16 +654,24 @@ PartSimulationRegistry.register('servo', {
         // alongside the duty when it knows it (ESP32Servo runs servos at 50, 200
         // and 330 Hz); without one, assume the 50 Hz every Servo library defaults to.
         const DEFAULT_SERVO_HZ = 50;
-        const unsubscribe = pinManager.onPwmChange(pinSIG, (pin, dutyCycle) => {
-          const freqHz = pinManager.getPwmFreq(pin) || DEFAULT_SERVO_HZ;
-          const pulseUs = (dutyCycle * 1e6) / freqHz;
+        const turn = (pulseUs: number) => {
           // Outside what any RC servo accepts: a disabled output or plain PWM.
-          if (pulseUs < 200 || pulseUs > 4000) return;
+          if (!(pulseUs >= 200 && pulseUs <= 4000)) return;
           const angle = Math.round(((pulseUs - MIN_PULSE_US) / (MAX_PULSE_US - MIN_PULSE_US)) * 180);
           el.angle = Math.max(0, Math.min(180, angle));
+        };
+        const offPwm = pinManager.onPwmChange(pinSIG, (pin, dutyCycle) => {
+          turn((dutyCycle * 1e6) / (pinManager.getPwmFreq(pin) || DEFAULT_SERVO_HZ));
+        });
+        let riseMs: number | null = null;
+        const offEdges = pinManager.onPinChange(pinSIG, (pin, high) => {
+          const now = pinManager.getPwmValue(pin) > 0 ? null : guestMillis(avrSimulator);
+          if (!high && riseMs !== null && now !== null) turn((now - riseMs) * 1000);
+          riseMs = high ? now : null;
         });
         return () => {
-          unsubscribe();
+          offPwm();
+          offEdges();
         };
       }
     }
@@ -820,6 +832,7 @@ PartSimulationRegistry.register('buzzer', {
     // (software pin toggling); on a PWM pin its ~490Hz carrier would otherwise
     // fire spurious onsets at the duty edges. This flag mutes that path.
     let pwmActive = false;
+    let pwmHz = 0; // what that PWM last played
     const el = element as any;
 
     // Timer2 register addresses
@@ -1010,7 +1023,12 @@ PartSimulationRegistry.register('buzzer', {
     unsubscribers.push(
       useSimulatorStore.subscribe((state) => {
         const running = state.boards.some((b) => b.running);
-        if (wasRunning && !running) stopTone();
+        if (wasRunning && !running) {
+          stopTone();
+          // The next run may be another sketch, and its clock is read afresh.
+          pwmActive = false;
+          timed = null;
+        }
         wasRunning = running;
       }),
     );
@@ -1032,8 +1050,8 @@ PartSimulationRegistry.register('buzzer', {
     const simMs = (): number => guestMillis(avrSimulator) ?? performance.now();
     // Whether the pin's edges reach here one by one, on the board's clock.
     // They do not on a board whose clock is in another process (a backend
-    // QEMU, an STM32: edges come in bursts over a socket, timed by the wall),
-    // nor through a transistor, where the lead's level is read off the solve
+    // QEMU: edges come in bursts over a socket, timed by the wall), nor
+    // through a transistor, where the lead's level is read off the solve
     // once per publish window, wherever the pin happens to be. There a pitch
     // cannot be measured, and half a period cannot be told from a rest by
     // 30 ms: the note keeps the steady pitch it always had, and ends only
@@ -1048,8 +1066,11 @@ PartSimulationRegistry.register('buzzer', {
         return false;
       }
     };
-    const timed = edgesAreTimed();
-    const restMs = timed ? BUZZER_REST_MS : BUZZER_COARSE_REST_MS;
+    // Asked at the first edge of a run: a board whose engine starts with Run (an
+    // ESP32, an STM32) has no clock to read before it.
+    let timed: boolean | null = null;
+    const isTimed = () => (timed ??= edgesAreTimed());
+    const restMs = () => (isTimed() ? BUZZER_REST_MS : BUZZER_COARSE_REST_MS);
     /** True when the other lead is on a supply: then it is a LOW pin that puts
      *  the voltage across the buzzer. */
     const sinksToPin = (): boolean => {
@@ -1084,7 +1105,7 @@ PartSimulationRegistry.register('buzzer', {
       restTimer = null;
       // A note the PWM path took over is its own to end.
       if (restSince === null || !isSounding || pwmActive) return;
-      if (simMs() - restSince < restMs) restTimer = setTimeout(rest, restMs / 2);
+      if (simMs() - restSince < restMs()) restTimer = setTimeout(rest, restMs() / 2);
       else stopTone();
     };
     const onLevel = (high: boolean) => {
@@ -1098,14 +1119,14 @@ PartSimulationRegistry.register('buzzer', {
         // A pitch is three periods in a row that agree: one that wanders (a
         // loop that also prints) keeps the note it has.
         agreeing =
-          timed && t > 0 && t <= BUZZER_LONGEST_PERIOD_MS && Math.abs(t - period) <= 0.02 * t ? agreeing + 1 : 0;
+          isTimed() && t > 0 && t <= BUZZER_LONGEST_PERIOD_MS && Math.abs(t - period) <= 0.02 * t ? agreeing + 1 : 0;
         period = t;
         if (!isSounding) note(timerHz());
         else if (agreeing >= 2 && Math.abs(1000 / t / noteHz - 1) > 0.03) note(1000 / t);
         return;
       }
       restSince = now;
-      if (isSounding && restTimer === null) restTimer = setTimeout(rest, restMs);
+      if (isSounding && restTimer === null) restTimer = setTimeout(rest, restMs());
     };
     unsubscribers.push(cancelRest);
 
@@ -1113,14 +1134,25 @@ PartSimulationRegistry.register('buzzer', {
       unsubscribers.push(
         pinManager.onPwmChange(pinSIG, (_: number, dc: number, timeMs?: number) => {
           if (onBench()) return;
-          pwmActive = true;
           cancelRest();
           const cpu = (avrSimulator as any).cpu;
           if (dc > 0) {
-            const freq = cpu ? getFrequency(cpu) : 440;
-            dutyLevel = levelForDuty(dc);
-            startTone(Math.max(20, Math.min(20000, freq)), timeMs);
+            // The carrier the engine reports with the duty: the note of an
+            // ESP32's tone() or of an STM32 timer. An AVR reports none.
+            const carrier = pinManager.getPwmFreq?.(pinSIG);
+            const freq = Math.max(20, Math.min(20000, carrier || (cpu ? getFrequency(cpu) : BUZZER_STEADY_HZ)));
+            const level = levelForDuty(dc);
+            // ledcWriteTone() sets the timer and then the duty: the same note, told twice.
+            if (carrier && pwmActive && isSounding && freq === pwmHz && level === dutyLevel) return;
+            pwmActive = true;
+            pwmHz = freq;
+            dutyLevel = level;
+            startTone(freq, timeMs);
           } else {
+            // The timer let the pin go, and a tone() made of levels may follow.
+            // An AVR's duty is polled, after the edges it made: there the pin
+            // stays the PWM's for the run.
+            pwmActive = !!cpu;
             stopTone(timeMs);
           }
         }),

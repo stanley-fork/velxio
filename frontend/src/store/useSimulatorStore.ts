@@ -42,9 +42,8 @@ import { PiBridgeShim } from '../simulation/PiBridgeShim';
 import { Esp32Bridge } from '../simulation/Esp32Bridge';
 import type { Ws2812Pixel } from '../simulation/Esp32Bridge';
 import { createEsp32Bridge } from '../simulation/Esp32BridgeFactory';
-import { Stm32Bridge, stm32PinNameToLinear } from '../simulation/Stm32Bridge';
+import { Stm32Bridge } from '../simulation/Stm32Bridge';
 import { createStm32Engine } from '../simulation/Stm32EngineFactory';
-import { STM32_LED } from '../components/velxio-components/Stm32BluePillElement';
 import { useEditorStore } from './useEditorStore';
 import { useProjectStore } from './useProjectStore';
 import {
@@ -1155,7 +1154,14 @@ function makePinPullHandler(boardId: string) {
     // guest read 0 forever. On wired+sourced nets the connector overrides
     // with the solved level right after, so the "mis-wired button still
     // works" bug does NOT come back: the solve remains authoritative.
-    if (pull !== 0 && !pm?.getOutputPins().has(gpio)) {
+    // An engine that says it reads its own pulls (`readsOwnPulls`) needs none
+    // of it, and loses by it: a pull that comes and goes inside one pinMode
+    // would leave its level behind, and so would the one a 10 kohm resistor
+    // of the board beats.
+    const bridge = (stm32BridgeMap.get(boardId) ?? esp32BridgeMap.get(boardId)) as
+      | { readsOwnPulls?: boolean }
+      | undefined;
+    if (pull !== 0 && !bridge?.readsOwnPulls && !pm?.getOutputPins().has(gpio)) {
       const sim = simulatorMap.get(boardId) as
         | { setPinState?: (pin: number, state: boolean) => void }
         | undefined;
@@ -2512,16 +2518,6 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     } else if (isEsp32Kind(boardKind)) {
       wireEsp32Board(id, boardKind, pm);
     } else if (isStm32BoardKind(boardKind)) {
-      // Onboard-LED pin + polarity per board kind. Blue/Black Pill drive PC13
-      // active-LOW; the F4 Discovery / Olimex / Netduino boards drive their LED
-      // active-HIGH on a different port pin (see STM32_LED).
-      const ledCfg = STM32_LED[boardKind] ?? { pin: 'PC13', activeLow: true };
-      const ledLinear = stm32PinNameToLinear(ledCfg.pin);
-      const paintLed = (gpioPin: number, state: boolean) => {
-        if (gpioPin !== ledLinear) return;
-        const dom = document.getElementById(id) as (HTMLElement & { led?: boolean }) | null;
-        if (dom && 'led' in dom) dom.led = ledCfg.activeLow ? !state : !!state;
-      };
       // An overlay may run this board in the tab (Stm32EngineFactory): wired
       // as an in-tab ESP32 engine is, kept where every STM32 bridge is kept.
       const engine = createStm32Engine(id, boardKind);
@@ -2533,11 +2529,6 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         // The crash notice of wireEsp32Board is about an ESP32.
         engine.onCrash = (data) =>
           serialCallback(`\r\n[Velxio] ${String(data['message'] ?? 'The firmware crashed.')}\r\n`);
-        const pinChanged = engine.onPinChange;
-        engine.onPinChange = (gpioPin, state) => {
-          pinChanged?.(gpioPin, state);
-          paintLed(gpioPin, state);
-        };
         return;
       }
       const bridge = new Stm32Bridge(id, boardKind);
@@ -2548,7 +2539,6 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       bridge.onPinChange = (gpioPin, state) => {
         const boardPm = pinManagerMap.get(id);
         if (boardPm) boardPm.triggerPinChange(gpioPin, state, 'mcu');
-        paintLed(gpioPin, state);
       };
       bridge.onPinChangeWithTime = getOscilloscopeCallback(id);
       // Record the guest's internal pull so NetlistBuilder stamps the weak

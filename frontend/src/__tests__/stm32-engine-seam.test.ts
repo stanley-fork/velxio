@@ -5,13 +5,15 @@
  * The engine here is a stand-in with the in-tab bridges' surface.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { BoardKind } from '../types/board';
+import type { BoardKind, OnboardLedVisual } from '../types/board';
 import type { Esp32Bridge } from '../simulation/Esp32Bridge';
+import { attachOnboardLeds } from '../simulation/onboardLeds';
 import { Stm32Bridge } from '../simulation/Stm32Bridge';
 import { createStm32Engine, installStm32EngineFactory } from '../simulation/Stm32EngineFactory';
 import { collectPinStates } from '../simulation/spice/collectPinStates';
 import {
   Esp32BridgeShim,
+  getBoardPinManager,
   getBoardSimulator,
   getStm32Bridge,
   useSimulatorStore,
@@ -30,6 +32,9 @@ class FakeEngine {
   onPinPwm: ((p: { gpio: number; duty_pct: number; freq_hz?: number }) => void) | null = null;
   onError: ((message: string, code?: string) => void) | null = null;
   onCrash: ((data: Record<string, unknown>) => void) | null = null;
+  onPinPull: ((pin: number, pull: 0 | 1 | 2) => void) | null = null;
+  readsOwnPulls = false;
+  readonly driven: Array<[number, boolean]> = [];
   readonly typed: Array<[number[], number | undefined]> = [];
   readonly resets: number[] = [];
   firmware: string | null = null;
@@ -55,7 +60,9 @@ class FakeEngine {
   setSensors(list: unknown[]): void {
     this.sensors = list;
   }
-  sendPinEvent(): void {}
+  sendPinEvent(pin: number, level: boolean): void {
+    this.driven.push([pin, level]);
+  }
   releasePinEvent(): void {}
   sendSerialBytes(bytes: number[], uart?: number): void {
     this.typed.push([bytes, uart]);
@@ -122,16 +129,26 @@ describe('an STM32 board on an engine in the tab', () => {
     expect(engine.typed).toEqual([[[0x6f, 0x6b], undefined]]);
   });
 
-  it('paints the board LED and gives the circuit its levels and PWM', () => {
+  it('gives the board LED and the circuit its levels and PWM', () => {
     const { id, engine } = place();
-    const el = document.createElement('div') as HTMLElement & { led?: boolean };
-    el.id = id;
-    el.led = false;
-    document.body.append(el);
-    engine.onPinChange!(PC13, false); // the Blue Pill's LED lights on a LOW
-    expect(el.led).toBe(true);
+    const pm = getBoardPinManager(id)!;
+    const led: OnboardLedVisual[] = [];
+    const detach = attachOnboardLeds(
+      KIND,
+      {
+        onPinChange: (pin, cb) => pm.onPinChange(pin, cb),
+        getPinState: (pin) => pm.getPinState(pin),
+        getOutputPins: () => pm.getOutputPins(),
+        onPinConfigChange: (pin, cb) => pm.onPinConfigChange(pin, cb),
+        observeWs2812: () => () => {},
+      },
+      (_led, visual) => led.push(visual),
+    );
     engine.onPinChange!(PC13, true);
-    expect(el.led).toBe(false);
+    engine.onPinChange!(PC13, false); // the Blue Pill's LED lights on a LOW
+    engine.onPinChange!(PC13, true);
+    expect(led.slice(-2)).toEqual([true, false]);
+    detach();
     engine.onPinPwm!({ gpio: PA8, duty_pct: 25, freq_hz: 1000 });
     const wires = ['PC13', 'PA8'].map((pinName, i) => ({
       id: `w${i}`,
@@ -141,6 +158,17 @@ describe('an STM32 board on an engine in the tab', () => {
     const pins = collectPinStates(id, KIND, wires);
     expect(pins.PC13).toEqual({ type: 'digital', v: 3.3 });
     expect(pins.PA8).toEqual({ type: 'pwm', duty: 0.25 });
+  });
+
+  it('leaves the level of a pull to an engine that reads its own', () => {
+    const { id, engine } = place();
+    engine.onPinPull!(PA8, 2);
+    engine.onPinPull!(PA8, 0);
+    expect(engine.driven).toEqual([[PA8, false]]); // and nothing ever takes it back
+    engine.readsOwnPulls = true;
+    engine.onPinPull!(PA8, 1);
+    expect(engine.driven).toHaveLength(1);
+    expect(getBoardPinManager(id)!.getPinPull(PA8)).toBe(1); // the circuit has the resistor all the same
   });
 
   it('runs, resets through its bridge, and stops with the reason when refused', async () => {
