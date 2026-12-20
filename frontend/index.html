@@ -26,7 +26,12 @@
         var s = document.createElement('script');
         s.async = true;
         s.src = 'https://www.googletagmanager.com/gtag/js?id=G-HPD8HTV3TG';
-        document.head.appendChild(s);
+        var add = function () { document.head.appendChild(s); };
+        /* A page that is on show before any script (ownEntryPage in
+           scripts/seo-html.mjs) gets its pictures first. What is measured until
+           then waits in dataLayer. */
+        if (document.documentElement.hasAttribute('data-own-entry')) window.addEventListener('load', add);
+        else add();
         window.dataLayer = window.dataLayer || [];
         function gtag(){dataLayer.push(arguments);}
         window.gtag = gtag;
@@ -86,18 +91,28 @@
     <link rel="manifest" href="/manifest.webmanifest" />
 
     <!-- ═══════════════════════════════════════════════
-         PRECONNECT (speed up external resources)
-    ═══════════════════════════════════════════════ -->
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="dns-prefetch" href="https://github.com" />
-    <link rel="dns-prefetch" href="https://discord.com" />
-
-    <!-- ═══════════════════════════════════════════════
          WEBFONTS — self-hosted, preloaded
     ═══════════════════════════════════════════════ -->
-    <link rel="preload" as="font" type="font/woff2" href="/fonts/Inter.var.woff2" crossorigin />
+    <link rel="preload" as="font" type="font/woff2" href="/fonts/Inter.latin.var.woff2" crossorigin />
     <link rel="preload" as="font" type="font/woff2" href="/fonts/JetBrainsMono.var.woff2" crossorigin />
   </head>
+  <script>
+    /* When the person set off for another page, for src/lib/staleChunkReload.ts.
+       Here, because they can do it before any of the code is in. Safari on a phone
+       has no beforeunload, and a link that the app opens itself stops the click. */
+    (function () {
+      var leaves = function () {
+        window.velxioLeftAt = performance.now();
+      };
+      window.addEventListener('beforeunload', leaves);
+      window.addEventListener('click', function (e) {
+        var a = !e.defaultPrevented && e.target.closest && e.target.closest('a[href]');
+        /* Not for one that opens beside this page, or goes down in it. */
+        if (!a || a.target || e.ctrlKey || e.metaKey || e.shiftKey) return;
+        if (a.href.split('#')[0] !== location.href.split('#')[0]) leaves();
+      });
+    })();
+  </script>
   <script>
     /* Theme bootstrap — runs before the first paint so a light-mode reader
        never gets a black flash (and a dark-mode reader never gets a white
