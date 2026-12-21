@@ -103,6 +103,7 @@ $WASI_SDK/bin/clang \
   -Wl,--export-table \
   -Wl,--no-entry \
   -Wl,--export=chip_setup \
+  -Wl,--export=__stack_pointer \
   -Wl,--allow-undefined \
   -I /path/to/sdk/include \
   mychip.c -o mychip.wasm
@@ -119,6 +120,7 @@ $WASI_SDK/bin/clang \
 | `-Wl,--export-table` | Exposes the function table so the host can invoke C function pointers (used for I2C / SPI / pin-watch callbacks) |
 | `-Wl,--no-entry` | No `_start` function, only exports |
 | `-Wl,--export=chip_setup` | Guarantees `chip_setup` survives DCE if linker is aggressive |
+| `-Wl,--export=__stack_pointer` | Lets the simulator put the chip's C stack back after a callback fails. A failure (a failed `assert`, a bad pointer) leaves the stack pointer where it happened; without this, a chip that fails thousands of times runs its stack into its own data |
 | `-Wl,--allow-undefined` | Treat unresolved `vx_*` symbols as WASM imports (the host provides them) |
 
 ### Convenience scripts
@@ -420,7 +422,9 @@ then clang's own lines. A line that names a place in `chip.c`
 A chip is linked with `--allow-undefined`, so some mistakes only show in the
 linked module. The compile reads its imports and exports
 (`backend/app/services/chip_module_check.py`) and refuses a chip no
-simulator could start:
+simulator could start. Two build errors whose cause clang names in its own
+terms get a sentence too: a chip without `chip_setup`, and a chip written
+for Wokwi on a server without the Wokwi API.
 
 | The compile says | What happened |
 |---|---|
@@ -428,6 +432,8 @@ simulator could start:
 | `The chip calls helper(), which is defined neither in the chip nor in the chip API.` | A function declared and never written, or a misspelt one. A chip may call only what `velxio-chip.h` declares `extern`. |
 | `The chip calls sleep(), usleep() or nanosleep(), which a chip cannot use` | A chip never waits: start a timer and do the work in its callback. |
 | `The chip calls fopen() or another file function, which a chip cannot use` | A chip has no files: keep the data in the source, the ROM or the chip's storage. |
+| `The chip exports two functions named chip_setup, so no simulator can load it.` | `export_name("chip_setup")` on a second function. wasm-ld links the two exports without a word. |
+| `This server's chip SDK has no wokwi-api.h (the Wokwi chip API), so a chip written for Wokwi does not compile here.` | The open-source server's SDK is `velxio-chip.h` alone. Write the chip with it: the [C API Reference](custom-chips-api-reference.md) lists every call. |
 
 The simulators provide a chip the functions `velxio-chip.h` declares and
 the WASI calls `printf`, `malloc`, `rand` and `time()` need;
@@ -436,7 +442,49 @@ runtimes define exactly those.
 
 ### Runtime errors
 
-**Chip console: `The chip needs functions the simulator does not provide (env.foo_bar)`**
+What a chip says while it runs goes to the **Output** panel, under the
+chip's own group (its name, the group its compile lines use), whether the
+chip runs in the tab or, on an ESP32 board, in the backend worker:
+
+- its `vx_log` and `printf` lines (the panel keeps the last 200 of each chip);
+- a chip that did not start: the reason, and the chip is outlined in red on
+  the canvas with the same sentence on hover;
+- an error in one of its callbacks while it runs, in the terms of its C code,
+  with the function it stopped in and the one that called it
+  (`in check(), called from sample()`). Each error is shown once, however
+  often it happens, and up to 20 different ones; if you clear the panel and
+  the chip keeps failing, the error comes back.
+
+Each time the chip starts again (you press Run, move one of its wires, or
+build it again, and on an ESP32 board each new run of the board), the panel
+drops what the chip said before; its build lines stay.
+
+| The panel says | What happened |
+|---|---|
+| `it reached an unreachable instruction` | A failed `assert` (the line before it, `Assertion failed: ...`, names the condition and the line), `abort()`, or a function that ended without returning its value. |
+| `it read or wrote outside its memory` | A bad pointer, or an index past the end of an array. |
+| `it divided an integer by zero` | `x / 0` or `x % 0` on integers. |
+| `an integer division overflowed` | The most negative `int` divided by `-1`. |
+| `an integer overflowed` | On an ESP32 board, or in Firefox: the same division, or a float too large converted to an integer, which those engines word the same. |
+| `it converted a float that is not a number, or too large, to an integer` | Rare in C: a cast such as `(int)x` does not stop the chip, it gives a wrong value (`-2147483648` for a NaN or a float out of range, as Velxio compiles it). |
+| `it ran out of stack` | A recursion that does not end, or a very large local array. |
+| `it called a function pointer that is not set, or not of its type` | A call through a `NULL` function pointer, or through a function cast to another type. |
+| `it read or wrote outside its memory, or called a function pointer that points to no function` | In Firefox, which words both the same: a bad pointer, or an index past the end of an array. |
+
+The panel says the same in Chrome, Edge, Firefox and Safari, and for a chip
+on an ESP32 board, but where an engine words two errors the same: then its
+sentence names both.
+
+A chip that failed in a callback goes on running, as it did before, so what
+it does next may be wrong: fix the first error first. The browser's developer
+console keeps the same lines, as `[chip:<id>]`.
+
+**Output: `The chip's setup ran, but the simulator could not finish connecting it: ...`**
+The chip itself started; what failed is the simulator's own wiring of it,
+so its timers, display or outputs may not work. This is not a mistake in
+the chip's code: please report it, with the whole line.
+
+**Output: `The chip did not start: The chip needs functions the simulator does not provide (env.foo_bar)`**
 The chip was compiled before the compile checked its imports. Compile it
 again: the compile log then says which call in its source needs them.
 
@@ -444,8 +492,9 @@ again: the compile log then says which call in its source needs them.
 - Is the chip wired? Open the chip and check pins are connected to the
   Arduino.
 - Is the simulation running?
-- Did `chip_setup` complete? Look at `[chip:<id>]` lines in the browser
-  console — `vx_log` and `printf` output land there.
+- Did `chip_setup` complete? Look at the chip's group in the **Output**
+  panel: a chip that did not start says why there, and a `vx_log` at the end
+  of `chip_setup` shows it ran.
 
 **Chip works in the sandbox but not in the browser**
 - Did you click "Compile" + "Save & Place" after editing the C? The

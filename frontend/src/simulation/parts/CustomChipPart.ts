@@ -40,6 +40,16 @@ import {
   type ChipBackedPartSpec,
 } from '../customChips/chipBackedParts';
 import { blobFromProperty, blobToProperty, type ChipBlobSpec } from '../customChips/chipBlobs';
+import {
+  CHIP_FAULT_EVENT,
+  chipRunErrorSentence,
+  chipRunStarted,
+  chipErrorText,
+  reportChipConnectFailure,
+  reportChipOutput,
+  reportChipStartFailure,
+  type ChipFaultDetail,
+} from '../customChips/chipOutput';
 
 /**
  * Compiled modules by their WASM, so a chip compiles once per page however
@@ -258,8 +268,16 @@ function persistBlobs(
   store.updateComponent(componentId, { properties: { ...component.properties, ...patch } });
 }
 
-/** Numeric values feed vx_attr_read; strings feed vx_attr_string_read. */
-function splitAttrs(raw: Record<string, unknown>): {
+/**
+ * A chip's attribute values, read both ways: as numbers for vx_attr_read and
+ * as text for vx_attr_string_read. Which one an attribute is, only the chip
+ * says, when it registers it, so every value goes to both maps and each read
+ * takes its own: "3.3V" is 3.3 to a numeric attribute and "3.3V" to a text
+ * one, and 42 is "42" to a text one. Text that began with a digit used to
+ * reach only the numeric map, so a text attribute read its C default
+ * (velxio-prod #494). The numeric reading is parseFloat's, as it was.
+ */
+export function splitAttrs(raw: Record<string, unknown>): {
   attrs: Record<string, number>;
   strAttrs: Record<string, string>;
 } {
@@ -268,7 +286,8 @@ function splitAttrs(raw: Record<string, unknown>): {
   for (const [k, v] of Object.entries(raw)) {
     const n = typeof v === 'number' ? v : parseFloat(String(v));
     if (!Number.isNaN(n)) attrs[k] = n;
-    else if (typeof v === 'string') strAttrs[k] = v;
+    if (typeof v === 'string') strAttrs[k] = v;
+    else if (typeof v === 'number' && Number.isFinite(v)) strAttrs[k] = String(v);
   }
   return { attrs, strAttrs };
 }
@@ -357,11 +376,62 @@ function customChipModel(componentId: string): ChipHostModel | null {
   };
 }
 
+/**
+ * Marks a custom chip that did not start (chipOutput's CHIP_FAULT_EVENT, from
+ * this tab or from the ESP32 worker): a red outline, and the sentence on
+ * hover. It goes when the chip starts again, or when the part detaches.
+ */
+export function markChipFaults(element: Element, componentId: string): () => void {
+  const el = element as HTMLElement;
+  if (
+    typeof window === 'undefined' ||
+    typeof window.addEventListener !== 'function' ||
+    !el?.style ||
+    typeof el.setAttribute !== 'function'
+  ) {
+    return () => {};
+  }
+  const title = el.getAttribute('title');
+  let marked = false;
+  const unmark = () => {
+    if (!marked) return;
+    marked = false;
+    delete el.dataset.chipFault;
+    if (title === null) el.removeAttribute('title');
+    else el.setAttribute('title', title);
+    el.style.outline = '';
+    el.style.outlineOffset = '';
+  };
+  const onFault = (e: Event) => {
+    const detail = (e as CustomEvent<ChipFaultDetail>).detail;
+    if (!detail || detail.componentId !== componentId) return;
+    if (detail.message === null) {
+      unmark();
+      return;
+    }
+    marked = true;
+    el.dataset.chipFault = detail.message;
+    el.setAttribute('title', detail.message);
+    el.style.outline = '2px solid #e53935';
+    el.style.outlineOffset = '2px';
+  };
+  window.addEventListener(CHIP_FAULT_EVENT, onFault);
+  return () => {
+    window.removeEventListener(CHIP_FAULT_EVENT, onFault);
+    unmark();
+  };
+}
+
 PartSimulationRegistry.register(CUSTOM_CHIP_ID, {
-  attachEvents: (_element, simulator, getArduinoPin, componentId) => {
+  attachEvents: (element, simulator, getArduinoPin, componentId) => {
     const model = customChipModel(componentId);
     if (!model) return () => {};
-    return attachChipHost(simulator, getArduinoPin, componentId, model);
+    const unmark = markChipFaults(element, componentId);
+    const detach = attachChipHost(simulator, getArduinoPin, componentId, model);
+    return () => {
+      detach();
+      unmark();
+    };
   },
 });
 
@@ -483,6 +553,8 @@ export function attachChipHost(
 ): () => void {
   const sim = simulator as any;
   const tag = model.metadataId;
+  // The chip starts again: what it said before leaves the Output panel.
+  chipRunStarted(componentId);
   const { wasmBase64, pins, pulls, display, romBytes } = model;
   const attrsObj = model.attrs;
   const strAttrsObj = model.strAttrs;
@@ -563,6 +635,9 @@ export function attachChipHost(
       sim.registerSensor(CUSTOM_CHIP_ID, virtualPin, {
         wasm_b64: wasmBase64,
         attrs: attrsObj,
+        // The text values, for the attributes the chip registers as strings:
+        // without them a chip in the worker read every one at its C default.
+        str_attrs: strAttrsObj,
         pin_map: pinMap,
         pad_volts: lastPadVolts,
         nets,
@@ -578,6 +653,7 @@ export function attachChipHost(
       );
     } catch (e) {
       console.error(`[${tag}:${componentId}] failed to register on ESP32 backend:`, e);
+      reportChipStartFailure(componentId, chipErrorText(e));
     }
 
     // The module's resistors (chip.json "pulls"). The chip runs in the
@@ -825,6 +901,10 @@ export function attachChipHost(
     /* a bridge that cannot bind yet: no clock */
   }
 
+  // Whether chip_setup ran: an error after it is this host's, not the chip's.
+  let started = false;
+  // Whether this console has had one of the chip's errors (see onError).
+  let warned = false;
   (async () => {
     try {
       // Compiling is the slow, async half of a chip's creation, and it is
@@ -850,7 +930,21 @@ export function attachChipHost(
         display,
         romBytes,
         blobs: model.blobs ? new Map(model.blobs) : null,
-        log: (s: string) => console.log(`[chip:${componentId}] ${s.replace(/\n$/, '')}`),
+        log: (s: string) => {
+          console.log(`[chip:${componentId}] ${s.replace(/\n$/, '')}`);
+          // vx_log's lines carry the runtime's "[chip] " mark, for this
+          // console; in the panel the chip's group names the chip, and the
+          // worker's vx_log lines have no mark.
+          reportChipOutput(componentId, 'log', s.replace(/^\[chip\] /, ''));
+        },
+        // The console has each error once too, when the panel writes it (for
+        // a part whose lines the panel does not show, the first one): a
+        // callback that traps on every fire of a fast timer would flood it.
+        onError: (where: string, e: unknown) => {
+          const said = reportChipOutput(componentId, 'error', chipRunErrorSentence(where, chipErrorText(e)));
+          if (said || !warned) console.warn(`[${tag}:${componentId}] the chip failed in ${where}:`, e);
+          warned = true;
+        },
       };
       // A part that holds its module (registerChipBackedPart) is created at
       // once the first time too: its chip is on the pins before the
@@ -901,6 +995,7 @@ export function attachChipHost(
       });
 
       inst.start();
+      started = true;
 
       // Overlay extensions (e.g. pro live sensor controls) hook the chip
       // lifecycle here; pure OSS registers none.
@@ -1033,6 +1128,8 @@ export function attachChipHost(
             // unaffected and still run at real time.
             instance.tickTimers(guestClock ? undefined : hostNanos, 6);
           } catch (e) {
+            // The chip's own traps are its callbacks' (onError): what gets
+            // here is this host's, for the console.
             console.error(`[${tag}:${componentId}] tickTimers threw:`, e);
           }
         } else {
@@ -1042,7 +1139,14 @@ export function attachChipHost(
       };
       rafHandle = requestAnimationFrame(tick);
     } catch (e) {
-      console.error(`[${tag}] ${componentId} failed to load:`, e);
+      if (started) {
+        // chip_setup ran: what failed is this host's own wiring of the chip.
+        console.error(`[${tag}] ${componentId} started, but could not be connected:`, e);
+        reportChipConnectFailure(componentId, chipErrorText(e));
+      } else {
+        console.error(`[${tag}] ${componentId} failed to load:`, e);
+        reportChipStartFailure(componentId, chipErrorText(e));
+      }
     }
   })();
 

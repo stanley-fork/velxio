@@ -9,7 +9,8 @@ Toolchain layout:
 The compile command mirrors the sandbox script verbatim:
   clang --target=wasm32-unknown-wasip1 -O2 -nostartfiles
         -Wl,--import-memory -Wl,--export-table -Wl,--no-entry
-        -Wl,--export=chip_setup -Wl,--allow-undefined
+        -Wl,--export=chip_setup -Wl,--export=__stack_pointer
+        -Wl,--allow-undefined
         -I <sdk> chip.c -o chip.wasm
 """
 from __future__ import annotations
@@ -26,7 +27,7 @@ from app.services.chip_module_check import (
     MODULE_CHECK_VERSION,
     check_chip_module,
     declared_functions,
-    explain_link_error,
+    explain_build_error,
 )
 
 # Upper bound on one clang run. A chip is one C file against one header;
@@ -49,6 +50,11 @@ COMPILE_FLAGS = (
     "-Wl,--export-table",
     "-Wl,--no-entry",
     "-Wl,--export=chip_setup",
+    # The C stack pointer, for the simulator to put back after a call into
+    # the chip fails: a trap unwinds the chip's wasm frames but not the C
+    # stack they took (velxio-prod #511; wasm_chip_runtime.py and
+    # ChipRuntime.ts _put_stack_back / _putStackBack).
+    "-Wl,--export=__stack_pointer",
     "-Wl,--allow-undefined",
 )
 
@@ -212,7 +218,7 @@ class ChipCompileService:
                     "wasm_base64": None,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
-                    "error": explain_link_error(result.stderr) or (
+                    "error": explain_build_error(result.stderr) or (
                         "The chip did not compile: the compiler's messages give the line of each error."
                     ),
                     "byte_size": 0,

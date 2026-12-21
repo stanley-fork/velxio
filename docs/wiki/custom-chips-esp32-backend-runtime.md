@@ -111,8 +111,9 @@ and instead of loading the WASM in the browser, calls:
 
 ```ts
 simulator.registerSensor('custom-chip', /* virtualPin */ 0xFF, {
-    wasm_b64: chipBase64,
-    attrs:    chipAttrs,
+    wasm_b64:  chipBase64,
+    attrs:     chipAttrs,      // the values as numbers, for vx_attr_read
+    str_attrs: chipStrAttrs,   // the same values as text, for vx_attr_string_read
 });
 ```
 
@@ -201,6 +202,27 @@ where the parent process reads them and forwards to the browser via the
 existing telemetry WS channel. Async is fine here because logs aren't on the
 firmware's critical path.
 
+Every `chip_log`, `chip_warning` and `chip_error` carries the chip's
+`component_id`, and the tab writes it in the Output panel under that chip's
+group, as it does for a chip it runs itself. A callback that traps sends a
+`chip_error` whose `where` names its kind (`timer`, `pin_watch`, `i2c`,
+`uart_rx`, `uart_write_done`, `spi_done`, `spi_exchange`), the names the
+tab's runtime uses; a chip that does not start sends one with `where:
+"load"`, and the tab outlines it on the canvas.
+
+An error goes once, then again at most every 5 seconds
+(`_CHIP_ERROR_AGAIN_S`) while it keeps happening: the panel shows it once,
+and shows it again after the student clears the panel. Two errors are the
+same one when the panel would word them the same: the same `where`, the
+same trap cause (the faulting address left out) and the same first two of
+the chip's own frames (`abort` and the library's `__` names skipped), so the
+same fault reached through other callers further out is one error. A chip
+sends 20 distinct errors (`_CHIP_ERRORS_PER_RUN`) and one more, which tells
+the panel to say there are more, and none after that in the run.
+
+The tab starts each chip of a run again when the run starts (`start_esp32`):
+what it said in the last run leaves the panel.
+
 ---
 
 ## Files
@@ -229,6 +251,8 @@ firmware's critical path.
 - ✅ **`vx_pin_read` → live QEMU GPIO state** via the worker's `_pin_state`
   cache (updated from every `_on_pin_change` event).
 - ✅ `vx_attr_register` / `vx_attr_read` (frontend pushes attrs into the sensor payload)
+- ✅ `vx_attr_register_string` / `vx_attr_string_len` / `vx_attr_string_read`
+  (the same values as text, in `str_attrs`)
 - `vx_i2c_attach` with the 4 callbacks: registers in the `I2cBusTable` by
   (controller, address), every address the chip attaches, on the controller
   its SDA is wired to

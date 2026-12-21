@@ -2936,6 +2936,10 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             try:
                 wasm_bytes = base64.b64decode(wasm_b64)
                 attrs      = s.get('attrs', {}) or {}
+                # The attributes' values as text, for the ones the chip
+                # registers as strings. Absent on older frontends, which
+                # sent no text at all.
+                str_attrs  = s.get('str_attrs', {}) or {}
                 pin_map    = s.get('pin_map', {}) or {}
                 # chip.json's display size and the canvas component id, so a
                 # framebuffer chip's rows can be routed to its element. Absent
@@ -3016,6 +3020,7 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
 
                 runtime = WasmChipRuntime(
                     wasm_bytes, attrs, _emit,
+                    str_attrs=str_attrs,
                     pin_map=pin_map,
                     pin_writer=_chip_pin_writer,
                     pin_reader=_chip_pin_reader,
@@ -3069,6 +3074,11 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
                 sensor_data['runtime'] = runtime
             except Exception as e:
                 _log(f"[custom-chip] failed to load: {e!r}")
+                # The tab says it under the chip's group and marks the chip
+                # (velxio-prod #506): the sentence a missing chip_setup or
+                # import gets (chip_module_check), or the trap itself.
+                _emit({'type': 'chip_error', 'where': 'load', 'error': str(e),
+                       'component_id': s.get('component_id') or None})
 
     def _detach_custom_chip_sensor(sensor_data: dict) -> None:
         """Undo _attach_custom_chip_sensor for a chip removed from the canvas.
@@ -3161,19 +3171,28 @@ def main() -> None:  # noqa: C901  (complexity OK for inline worker)
             _pads.chip_drive(self.gpio, self.owner, level)
 
         # The chip timer thread's view of it (see _chip_timer_thread). Asking
-        # the twin the time takes the samples due, so a pad that moved while
-        # the thread was asking is due at once.
+        # the twin the time takes the samples due, so the pad may have moved
+        # since the thread last put it.
         def next_timer_deadline(self):
+            looked = self._looked_ns
+            floor = None if looked is None else looked + _MPU_INT_LOOK_NS
             if self.slave.int_pad() != self._last:
-                return 0
+                if floor is None or self._pulses is None:
+                    return 0
+                # The end of the pulse on the pad is due at once. A pulse
+                # that started since the last look waits for the floor, as
+                # any sample does: that look delivers it, live or over.
+                # Looking at once took the lock at every edge on a host slow
+                # enough that the next 8 kHz sample began before the thread
+                # asked again (velxio-prod #505).
+                active, _idle = self.slave.int_pad_levels()
+                return 0 if self._last == active else floor
             # Asking the time takes the samples due: one that pulsed since
             # the pad was last looked at is owed a pulse, over or not, at the
             # next look the floor allows.
-            looked = self._looked_ns
             if self._pulses is not None and self.slave.int_pulses() != self._pulses:
-                return 0 if looked is None else looked + _MPU_INT_LOOK_NS
-            return self.slave.int_wake_ns(
-                None if looked is None else looked + _MPU_INT_LOOK_NS)
+                return 0 if looked is None else floor
+            return self.slave.int_wake_ns(floor)
 
         def fire_due_timers(self) -> None:
             self._looked_ns = _chip_now_ns()
