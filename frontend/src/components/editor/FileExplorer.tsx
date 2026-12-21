@@ -6,7 +6,7 @@ import type { AutoSaveState } from '../../hooks/useAutoSaveProject';
 import type { WorkspaceFile } from '../../store/useEditorStore';
 import { useSimulatorStore, keepWireShapes } from '../../store/useSimulatorStore';
 import { useOscilloscopeStore } from '../../store/useOscilloscopeStore';
-import { installChipFileSync, ensureChipWasm, flushChipFileSync } from '../../services/chipFiles';
+import { installChipFileSync, ensureChipWasm, flushChipFileSync, chipCompileLogger } from '../../services/chipFiles';
 import { getChipActions, getChipActionsVersion, subscribeChipActions } from '../../lib/chipActions';
 import { fileIconFor, getFileIconsVersion, subscribeFileIcons } from '../../lib/fileIcons';
 import type { BoardKind } from '../../types/board';
@@ -652,9 +652,10 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
 
   const compileChipNow = useCallback(async (chipId: string) => {
     setChipCompileState((s) => ({ ...s, [chipId]: 'busy' }));
-    const r = await ensureChipWasm(chipId, (type, message) => {
-      if (type === 'error') console.warn(`[custom-chip] ${message}`);
-    });
+    // Into the compile console, under the chip's own section, as the
+    // toolbar's Compile writes it: the compiler's errors are what the student
+    // needs, and the console marks their lines in chip.c.
+    const r = await ensureChipWasm(chipId, chipCompileLogger(chipId));
     setChipCompileState((s) => ({ ...s, [chipId]: r.ok ? 'ok' : (r.error ?? 'error') }));
   }, []);
 
@@ -779,10 +780,18 @@ export const FileExplorer: React.FC<FileExplorerProps> = ({ onSaveClick, onNewCl
     (fileId: string, boardId: string, groupId: string) => {
       if (boardId !== activeBoardId) {
         switchToBoard(boardId, groupId);
+      } else if (groupId !== activeGroupId) {
+        // Opening a chip's file makes the chip's group active and leaves the
+        // board active (switchToChip). A click on that board's sketch then
+        // changed no board, kept the chip's group, and opened a file the
+        // editor could not find in it: the editor came up blank, and what was
+        // typed there was lost. The board is already the active one, so only
+        // its group comes back.
+        setActiveGroup(groupId);
       }
       openFile(fileId);
     },
-    [activeBoardId, switchToBoard, openFile],
+    [activeBoardId, activeGroupId, switchToBoard, setActiveGroup, openFile],
   );
 
   // Chip program groups aren't tied to a board — switching to one just makes

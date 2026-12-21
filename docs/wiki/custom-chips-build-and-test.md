@@ -82,7 +82,7 @@ When the backend is running:
 
 ```bash
 curl http://localhost:8001/api/compile-chip/status
-# {"available":true,"wasi_sdk":"/opt/wasi-sdk","sdk_include":"/app/sdk"}
+# {"available":true,"wasi_sdk":"/opt/wasi-sdk","sdk_include":"/app/sdk","sdk_version":"3f9c0a1b2d4e5f60"}
 ```
 
 If `available: false`, set `WASI_SDK` and restart uvicorn, or rebuild the
@@ -162,13 +162,23 @@ Response:
   "stdout": "",
   "stderr": "",
   "error": null,
-  "byte_size": 63287
+  "byte_size": 63287,
+  "sdk_version": "3f9c0a1b2d4e5f60"
 }
 ```
 
 On compile errors `success` is `false` and `stderr` contains the clang
 output. The endpoint never returns 5xx — it surfaces compiler errors as
 data so the UI can show them.
+
+`sdk_version` names what the module is made of besides its source: a hash of
+every file in the SDK folder (`velxio-chip.h` and whatever the image ships
+beside it), the wasi-sdk's `VERSION` file and the compile flags. The editor
+stores it on the chip next to the compiled module and compiles the chip again
+when the server reports another one, so a header fix reaches projects saved
+before it. If that rebuild fails (a login-gated server, or a header the chip
+no longer compiles against), the chip keeps running the module from its last
+build and the compile log says why.
 
 You can also hit the endpoint manually:
 
@@ -399,13 +409,36 @@ Your local header is out of sync with the runtime. Re-pull the latest
 You're using the old target name. The compile scripts use
 `wasm32-unknown-wasip1` (the modern equivalent). Update your invocation.
 
+### Errors the compile explains
+
+The editor's compile (the toolbar's Compile and the chip's own Compile
+button in the file explorer) writes a failed chip compile into the compile
+console under the chip's name: first a sentence that says what to change,
+then clang's own lines. A line that names a place in `chip.c`
+(`chip.c:12:5: error: ...`) also marks that line in the editor.
+
+A chip is linked with `--allow-undefined`, so some mistakes only show in the
+linked module. The compile reads its imports and exports
+(`backend/app/services/chip_module_check.py`) and refuses a chip no
+simulator could start:
+
+| The compile says | What happened |
+|---|---|
+| `The chip has no chip_setup function, so the simulator cannot start it.` | No `void chip_setup(void)` (a chip written for Wokwi: no `chip_init`), or a C++ chip without `extern "C"`. |
+| `The chip calls helper(), which is defined neither in the chip nor in the chip API.` | A function declared and never written, or a misspelt one. A chip may call only what `velxio-chip.h` declares `extern`. |
+| `The chip calls sleep(), usleep() or nanosleep(), which a chip cannot use` | A chip never waits: start a timer and do the work in its callback. |
+| `The chip calls fopen() or another file function, which a chip cannot use` | A chip has no files: keep the data in the source, the ROM or the chip's storage. |
+
+The simulators provide a chip the functions `velxio-chip.h` declares and
+the WASI calls `printf`, `malloc`, `rand` and `time()` need;
+`test/backend/unit/test_chip_compile_messages.py` checks that both
+runtimes define exactly those.
+
 ### Runtime errors
 
-**Chip console: `Chip WASM imports missing in host: env.foo_bar`**
-Your chip uses an extern that the runtime doesn't provide. Either:
-- The function name is wrong (typo of a `vx_*` function).
-- You added a custom `extern` thinking the host would provide it. The
-  host only provides the functions in `velxio-chip.h`.
+**Chip console: `The chip needs functions the simulator does not provide (env.foo_bar)`**
+The chip was compiled before the compile checked its imports. Compile it
+again: the compile log then says which call in its source needs them.
 
 **Chip seems to do nothing on canvas**
 - Is the chip wired? Open the chip and check pins are connected to the
