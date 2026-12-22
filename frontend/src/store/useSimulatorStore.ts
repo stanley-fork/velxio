@@ -16,9 +16,10 @@ import { RP2040Simulator } from '../simulation/RP2040Simulator';
 import { RiscVSimulator } from '../simulation/RiscVSimulator';
 import { Esp32C3Simulator } from '../simulation/Esp32C3Simulator';
 import { PinManager } from '../simulation/PinManager';
-import { ExternalPinScopeFeed } from '../simulation/externalPinScope';
+import { BridgeScopeFeed } from '../simulation/externalPinScope';
 import { SignalRouter } from '../simulation/SignalRouter';
 import { requestElectricalResolve } from '../simulation/spice/electricalResolveHook';
+import { boardPinGroupFor } from '../simulation/spice/boardPinGroups';
 import { seedPull } from '../simulation/pullSeeds';
 import { ledcSignalForChannel } from '../simulation/esp32-signals';
 import type { Wire, WireInProgress, WireEndpoint } from '../types/wire';
@@ -121,6 +122,7 @@ import {
   RemoteSpiLane,
   type HardwareBusSignal,
 } from '../simulation/buses';
+import { inputDoors } from '../simulation/buses/boardPins';
 import { RemoteI2cLane } from '../simulation/buses/remoteI2c';
 import { RemoteUartLane } from '../simulation/buses/remoteUart';
 import { I2cEchoListeners } from '../simulation/buses/i2cEchoListeners';
@@ -259,13 +261,16 @@ export class Esp32BridgeShim {
   onPinChangeWithTime: ((pin: number, state: boolean, timeMs: number) => void) | null = null;
   onBaudRateChange: ((baud: number) => void) | null = null;
   /** Levels the circuit applies; the engine only reports the ones it drives. */
-  private externalScope = new ExternalPinScopeFeed(() => performance.now());
+  private readonly externalScope: BridgeScopeFeed;
   private bridge: Esp32Bridge;
 
-  /** The clock this board's scope samples are stamped on: the page's own,
-   *  as the bridge stamps its edges (see boardScopeClockMs). */
+  /** The clock this board's scope samples are stamped on (see boardScopeClockMs). */
   scopeClockMs(): number {
-    return performance.now();
+    return this.externalScope.clockMs();
+  }
+  /** See scopeUndrawnBusSignal. */
+  get scopeDrawsHardwareBuses(): boolean {
+    return this.externalScope.drawsHardwareBuses;
   }
 
   /**
@@ -318,6 +323,7 @@ export class Esp32BridgeShim {
 
   constructor(bridge: Esp32Bridge, pm: PinManager) {
     this.bridge = bridge;
+    this.externalScope = new BridgeScopeFeed(bridge);
     this.pinManager = pm;
     this.i2cLane = new RemoteI2cLane(bridge.boardId, bridge.boardKind);
     this.uartLane = new RemoteUartLane(bridge.boardId, bridge.boardKind, (unit, bytes) =>
@@ -390,6 +396,19 @@ export class Esp32BridgeShim {
   }
 
   /**
+   * The level the circuit has on the board's reset pad: LOW holds the chip in
+   * reset. A bridge whose engine has the pin takes it, running or not.
+   */
+  setResetPin(level: boolean): void {
+    (this.bridge as { setResetPin?: (level: boolean) => void }).setResetPin?.(level);
+  }
+
+  /** The board's supply, in volts, which its ADC converts against (partUtils.analogRailVolts). */
+  get analogRail(): number {
+    return boardPinGroupFor(this.bridge.boardKind).vcc;
+  }
+
+  /**
    * Show the oscilloscope a level the CIRCUIT applied.
    *
    * The engine reports `gpio_change` when the FIRMWARE drives a pad; an
@@ -398,8 +417,6 @@ export class Esp32BridgeShim {
    * ever (see simulation/externalPinScope). Skipped when the bridge dropped
    * the injection because a backend sensor owns that line — reporting a level
    * that was never applied is the one thing worse than reporting none.
-   * `performance.now()` is deliberate: it is the clock the bridge stamps its
-   * own edges with.
    */
   private reportExternalLevel(pin: number, state: boolean): void {
     if (this.bridge.ownsSensorPin(pin)) return;
@@ -414,10 +431,7 @@ export class Esp32BridgeShim {
     // setPinState is the model). Same gates as the scope: not for a pad the
     // guest drives, nor for a line a backend sensor owns.
     this.pinManager.triggerPinChange(pin, state, 'external');
-    // The store hands the scope callback to the BRIDGE (that is where the
-    // engine's own edges arrive), so that is the sink to reach for; the
-    // shim's own slot is honoured first for the tests that fill it.
-    this.externalScope.emit(this.onPinChangeWithTime ?? this.bridge.onPinChangeWithTime, pin, state);
+    this.externalScope.emit(this.onPinChangeWithTime, pin, state);
   }
 
   /**
@@ -926,7 +940,7 @@ export class Esp32BridgeShim {
     const pins: import('../simulation/buses').BoardPins = {
       onPinChange: (pin, cb) => this.pinManager.onPinChange(pin, cb),
       peekPinState: (pin) => this.pinManager.peekPinState(pin),
-      driveInput: (pin, level) => this.setPinState(pin, level),
+      ...inputDoors(this),
       // The net a software I2C bus puts its pull-ups on (softI2c.ts): an
       // ESP32 says it released a line on the direction channel only.
       pinHost: this.pinManager,
@@ -1239,13 +1253,17 @@ class Stm32BridgeShim {
   onPinChangeWithTime: ((pin: number, state: boolean, timeMs: number) => void) | null = null;
   onBaudRateChange: ((baud: number) => void) | null = null;
   /** Levels the circuit applies; the worker only reports the ones it drives. */
-  private externalScope = new ExternalPinScopeFeed(() => performance.now());
+  private readonly externalScope: BridgeScopeFeed;
   private bridge: Stm32Bridge;
   private _i2cTransactionListeners = new I2cEchoListeners();
 
   /** The clock this board's scope samples are stamped on (see boardScopeClockMs). */
   scopeClockMs(): number {
-    return performance.now();
+    return this.externalScope.clockMs();
+  }
+  /** See scopeUndrawnBusSignal. */
+  get scopeDrawsHardwareBuses(): boolean {
+    return this.externalScope.drawsHardwareBuses;
   }
 
   /** The board's SPI lane: the STM32 runs in a backend QEMU worker, so its
@@ -1265,6 +1283,7 @@ class Stm32BridgeShim {
 
   constructor(bridge: Stm32Bridge, pm: PinManager) {
     this.bridge = bridge;
+    this.externalScope = new BridgeScopeFeed(bridge);
     this.pinManager = pm;
     this.i2cLane = new RemoteI2cLane(bridge.boardId, bridge.boardKind);
     this.uartLane = new RemoteUartLane(bridge.boardId, bridge.boardKind, (unit, bytes) =>
@@ -1307,14 +1326,12 @@ class Stm32BridgeShim {
   setPinState(pin: number, state: boolean): void {
     this.bridge.sendPinEvent(pin, state);
     // …and tell the scope, which otherwise only ever hears the edges the
-    // firmware drives (see simulation/externalPinScope). The sink lives on the
-    // bridge, where the worker's own edges arrive, and carries the same
-    // `performance.now()` clock they are stamped with.
+    // firmware drives (see simulation/externalPinScope).
     if (this.pinManager.getOutputPins().has(pin)) return;
     // And the wire's level channel, as on every other board (see the ESP32
     // shim above): a chip in this tab watching the pin reads it there.
     this.pinManager.triggerPinChange(pin, state, 'external');
-    this.externalScope.emit(this.onPinChangeWithTime ?? this.bridge.onPinChangeWithTime, pin, state);
+    this.externalScope.emit(this.onPinChangeWithTime, pin, state);
   }
 
   /** Nothing in the circuit drives the pad any more; see Esp32BridgeShim.releasePinState. */
@@ -1448,7 +1465,7 @@ class Stm32BridgeShim {
       ...this.remoteLane.binding({
         onPinChange: (pin, cb) => this.pinManager.onPinChange(pin, cb),
         peekPinState: (pin) => this.pinManager.peekPinState(pin),
-        driveInput: (pin, level) => this.setPinState(pin, level),
+        ...inputDoors(this),
       }),
       i2c: this.i2cLane.ports,
       uart: this.uartLane.ports,
@@ -2357,13 +2374,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       }
     };
     // Whether a sample for this pin would land anywhere. A producer whose
-    // timestamp costs something (the in-browser engines read
-    // performance.now() per edge, a few hundred ns in some browsers, times
-    // millions of edges on a bit-banged bus) asks first; the answer is the
-    // same test the feed runs, so skipping it drops nothing. The bus
-    // synthesizers ask on every Wire or SPI step (simulation/busScope.ts),
-    // so the board's watched pins are kept as a set, rebuilt when the
-    // channel list changes.
+    // timestamp costs something (times millions of edges on a bit-banged
+    // bus) asks first; the answer is the same test the feed runs, so
+    // skipping it drops nothing. The bus synthesizers ask on every Wire or
+    // SPI step (simulation/busScope.ts), so the board's watched pins are
+    // kept as a set, rebuilt when the channel list changes.
     let seenChannels: unknown = null;
     let watched = new Set<number>();
     const wants = (pin: number): boolean => {
@@ -4542,6 +4557,8 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // through here. Non-paid web users get the prompt instead of a run.
       if (blockedByBoardGate(board.boardKind, 'run')) return;
 
+      useOscilloscopeStore.getState().boardStarted(boardId);
+
       if (isPiBoardKind(board.boardKind)) {
         // A Run pressed while the overlay's engine is still loading waits for it.
         if (board.enginePinned !== 'linux' && deferUntilInstantEngine(boardId, () => get().startBoard(boardId))) return;
@@ -4876,6 +4893,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           setTimeout(() => {
             // Run was pressed meanwhile, or the board is gone or has another bridge
             if (esp32Bridge.connected || getEsp32Bridge(boardId) !== esp32Bridge) return;
+            useOscilloscopeStore.getState().boardStarted(boardId);
             esp32Bridge.connect();
             set((s) => ({
               boards: s.boards.map((b) => (b.id === boardId ? { ...b, running: true } : b)),
@@ -6682,20 +6700,24 @@ setInterconnectRuntime({
 icBindBoard(INITIAL_BOARD_ID, 'arduino-uno');
 icUpdateWires(useSimulatorStore.getState().wires);
 
-// React to wire mutations from any source (drag, import, setState, ...).
+// React to a change of the circuit from any source (drag, import, setState,
+// ...). A breadboard is one of its parts, and may come after the wires on it.
 let lastWiresRef: readonly Wire[] = useSimulatorStore.getState().wires;
 let lastBoardsRef: readonly BoardInstance[] = useSimulatorStore.getState().boards;
+let lastPartsRef: unknown = useSimulatorStore.getState().components;
 useSimulatorStore.subscribe((state) => {
   const wiresChanged = state.wires !== lastWiresRef;
   const boardsChanged = state.boards !== lastBoardsRef;
+  const partsChanged = state.components !== lastPartsRef;
   if (boardsChanged) {
     lastBoardsRef = state.boards;
     // Bind any boards that appeared in state but not yet in interconnect
     // (covers paths that bypass addBoard, e.g. import-from-zip, hot reload).
     for (const b of state.boards) icBindBoard(b.id, b.boardKind);
   }
-  if (wiresChanged || boardsChanged) {
+  if (wiresChanged || boardsChanged || partsChanged) {
     lastWiresRef = state.wires;
+    lastPartsRef = state.components;
     icUpdateWires(state.wires);
   }
 });

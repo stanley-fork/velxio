@@ -58,10 +58,11 @@ export interface NetResolver {
    * Every board pin on the pin's net, one per board it reaches, and the rail
    * when the net is tied to one. A net that runs from one board's SDA to
    * another's carries a chip on it to BOTH masters, and an I2C target is
-   * placed on each of them (F5, the cross-board case). Optional: a resolver
+   * placed on each of them (F5, the cross-board case). With `everyPad`, also
+   * the other pins of a board that share the node. Optional: a resolver
    * without it reaches one board, the one `resolve` names.
    */
-  resolveAll?(ref: PinRef): ResolvedPin[];
+  resolveAll?(ref: PinRef, everyPad?: boolean): ResolvedPin[];
   /** Board kind of a board id, or undefined for a board that is gone. */
   boardKind(boardId: string): string | undefined;
   /** What the user calls the board, for the notes. */
@@ -251,9 +252,10 @@ export interface SpiDevice {
    * What the chip will shift out on its NEXT frame, without consuming
    * anything. A real chip puts its MISO bits on the wire before it has seen the
    * byte the master is clocking in, so a software (bit-banged) master reads
-   * them bit by bit ahead of time. Responders implement it; write-only sinks
-   * leave it out (their MISO is high impedance). Hardware controllers never
-   * need it: the engine exchanges the whole frame in one call.
+   * them bit by bit ahead of time. Responders implement it, and answer null
+   * for a frame they leave the line in high impedance in; write-only sinks
+   * leave it out (their MISO always is). Hardware controllers never need it:
+   * the engine exchanges the whole frame in one call.
    */
   peekMiso?(): number | null;
   /**
@@ -573,6 +575,11 @@ export interface UartControllerPort {
   /** A byte arriving at the controller's RX. */
   receive(byte: number): void;
   config(): UartConfig;
+  /**
+   * The engine has its receiver hear what it sends when both are on one pad (a
+   * half-duplex UART): that byte is not handed back to it by the wire.
+   */
+  readonly echoesOwnTx?: boolean;
   /** Live routing, or 'static' when the pins are fixed by the board table. */
   routing(): UartRouting | 'static';
   /** Routing changed (the sketch moved the pins): the fabric recomputes. */
@@ -626,7 +633,11 @@ export interface GuestClock {
 
 /** The minimal pin surface the fabric needs from a board. */
 export interface BoardPins {
-  onPinChange(pin: number, cb: (pin: number, level: boolean) => void): () => void;
+  /** `source`: whether the program moved the pin or something outside did, when the board can say. */
+  onPinChange(
+    pin: number,
+    cb: (pin: number, level: boolean, source?: 'mcu' | 'external') => void,
+  ): () => void;
   /** Last level the MCU (or a part) put on the pin, undefined if never set. */
   peekPinState(pin: number): boolean | undefined;
   /**
@@ -640,6 +651,9 @@ export interface BoardPins {
   onPadChange?(pin: number, cb: () => void): () => void;
   /** Drive a pin as an INPUT to the MCU (a device answering on MISO/SDA/RX). */
   driveInput?(pin: number, level: boolean): void;
+  /** Let go of such a pin: it has again what the rest of the board puts on it,
+   *  or its own pull, or it floats. */
+  releaseInput?(pin: number): void;
   /**
    * The board's PinManager as a board-pin net sees it (customChips/busNets),
    * for a bus that is a line with drivers and pull resistors on it rather
