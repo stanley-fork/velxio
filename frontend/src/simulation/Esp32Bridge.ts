@@ -208,15 +208,15 @@ export class Esp32Bridge {
   wifiEnabled = false;
 
   /**
-   * Base64 FAT16 image for the BOARD's own microSD slot, set before connect().
-   * Undefined for a board with no slot.
+   * The FAT16 image of the card in the BOARD's own microSD slot, set before
+   * connect(). Undefined for a board with no slot.
    *
    * It is not sent to the worker any more (project board-buses-2026-09, F4):
    * the slot is a device of the bus fabric, and the card that answers the
    * guest is the portable model the bus map carries. This is what the shim
    * builds that card from, on every engine.
    */
-  sdImageB64: string | undefined = undefined;
+  sdImage: Uint8Array | undefined = undefined;
 
   // Callbacks wired up by useSimulatorStore
   onSerialData: ((char: string, uart?: number) => void) | null = null;
@@ -328,6 +328,13 @@ export class Esp32Bridge {
   onError: ((msg: string) => void) | null = null;
   onSystemEvent: ((event: string, data: Record<string, unknown>) => void) | null = null;
   onCrash: ((data: Record<string, unknown>) => void) | null = null;
+  /**
+   * A line for the user about this board's run, from an engine an overlay runs
+   * in the tab (this worker's protocol has none). The store writes it into the
+   * monitor as its own (appendSimulatorNote): given to onSerialData it would
+   * pass for something the firmware printed.
+   */
+  onNote?: ((text: string) => void) | null;
   onWifiStatus: ((status: WifiStatus) => void) | null = null;
   onBleStatus: ((status: BleStatus) => void) | null = null;
   /**

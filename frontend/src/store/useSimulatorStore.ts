@@ -54,7 +54,7 @@ import {
   type FingerprintFile,
 } from '../utils/sourceFingerprint';
 import { useVfsStore } from './useVfsStore';
-import { b64ToBytes, buildProjectSdImage, decodeSdFiles, bytesToB64 } from '../utils/sdCardFiles';
+import { buildProjectSdImage, cardFullNote, decodeSdFiles } from '../utils/sdCardFiles';
 import {
   autoWireColor,
   DEFAULT_WIRE_COLOR,
@@ -89,7 +89,7 @@ import {
   type BoardSeatPlan,
 } from '../utils/boardSeat';
 import { createSerialBatcher } from './serialBatcher';
-import { emitSerialTap } from './serialTap';
+import { emitSerialTap, emitSimulatorNote } from './serialTap';
 import { applySerialWireDisplay, applySerialWireTransmit, nominalBaud } from './serialWire';
 import type { SerialLink } from './serialWire';
 
@@ -536,8 +536,8 @@ export class Esp32BridgeShim {
       slot && slot.bus === 'spi' && slot.sck !== undefined
         ? { sck: slot.sck, mosi: slot.mosi, miso: slot.miso, cs: slot.csPin }
         : null;
-    const b64 = this.bridge.sdImageB64;
-    if (!pins || !b64) {
+    const image = this.bridge.sdImage;
+    if (!pins || !image) {
       this.sdHandle?.();
       this.sdHandle = null;
       this.sdCard = null;
@@ -545,14 +545,8 @@ export class Esp32BridgeShim {
       return;
     }
     if (!this.sdCard) {
-      try {
-        const image = b64ToBytes(b64);
-        this.sdImageBytes = image.length;
-        this.sdCard = new SdSpiCard(image);
-      } catch (e) {
-        console.warn('[microsd] the board slot image could not be read', e);
-        return;
-      }
+      this.sdImageBytes = image.length;
+      this.sdCard = new SdSpiCard(image);
       this.sdCard.setCs(false);
     }
     const card = this.sdCard;
@@ -1615,6 +1609,53 @@ export function scopeSeedFor(boardId: string, pin: number): { timeMs: number; st
   return { timeMs, state: pm.getPinState(pin) };
 }
 
+/** The files of a board's sketch; the open ones for a board whose group has none. */
+function sketchFiles(board: BoardInstance) {
+  const { fileGroups, files } = useEditorStore.getState();
+  const own = fileGroups[board.activeFileGroupId];
+  return own?.length ? own : files;
+}
+
+/**
+ * The image of a memory card at Run: the data files of the sketch of the board
+ * that reads it (null: of the board in the editor), and the files the user put
+ * on it, as the card's panel keeps them. That board's monitor names the files
+ * the card has no room for.
+ */
+export function projectSdImage(boardId: string | null, sdFiles: unknown): Uint8Array {
+  const { boards, activeBoardId } = useSimulatorStore.getState();
+  const board = boards.find((b) => b.id === (boardId ?? activeBoardId));
+  const files = board ? sketchFiles(board) : useEditorStore.getState().files;
+  return buildProjectSdImage(files, decodeSdFiles(sdFiles), {
+    onLeftOut: (names) => {
+      const note = cardFullNote(names);
+      // once: a card on the canvas is made again with every wire it gets
+      if (board && !board.serialOutput.includes(note)) appendSimulatorNote(board.id, note);
+    },
+  });
+}
+
+/**
+ * The image of the card in a board's OWN microSD slot; undefined for a board
+ * with none.
+ *
+ * It is made here because such a card has no component on the canvas to carry
+ * it. A card the user wired there is another one: it builds its own image in the
+ * part and reaches its bus through its own wires. One with no wire at all stands
+ * for the card in the slot, as it did before boards had a panel for theirs.
+ */
+function builtInSdImage(board: BoardInstance): Uint8Array | undefined {
+  if (getProBoard(board.boardKind)?.builtInSd === undefined) return undefined;
+  const { components, wires } = useSimulatorStore.getState();
+  const isWired = (id: string) =>
+    wires.some((w) => w.start.componentId === id || w.end.componentId === id);
+  const loose = components.find((c) => c.metadataId === 'microsd-card' && !isWired(c.id));
+  return projectSdImage(
+    board.id,
+    board.sdFiles?.length ? board.sdFiles : loose?.properties.sdFiles,
+  );
+}
+
 /** Upload a QEMU-Linux board's editor file group into the guest home and run
  * its script (guestHome/autoRun overridable per overlay board). Used by the
  * boot auto-run and by Run on an already-booted board. */
@@ -2313,16 +2354,36 @@ export function appendHardwareSerial(boardId: string, chunk: string): void {
  * would show (an e-paper that refreshed blank because the picture went to the
  * wrong RAM plane). The Circuit check carries the same sentence, but it is
  * read at the NEXT Run; this is read while the blank panel is on screen.
+ * `kind`: 'error' for one that says why the board's run ends there.
+ *
+ * It is no byte of the board's UART: the raw tap does not hear it (a consumer
+ * that waits for what the firmware prints must not take ours for it), and a
+ * monitor set to another baud rate still shows it as it is.
  */
-export function appendSimulatorNote(boardId: string, text: string): void {
+export function appendSimulatorNote(
+  boardId: string,
+  text: string,
+  kind: 'note' | 'error' = 'note',
+): void {
   const line = `\r\n[Velxio] ${text}\r\n`;
   // A Linux board's console is a terminal fed by the bridge's serial callback,
   // not by the store: a note that only lands in serialOutput stays invisible
   // there until the terminal is mounted again. Send it down the path the
   // guest's own bytes take; that callback appends to the store as well.
   const onSerial = bridgeMap.get(boardId)?.onSerialData;
-  if (onSerial) onSerial(line);
-  else appendSerial(boardId, line);
+  if (onSerial) {
+    onSerial(line);
+  } else {
+    // What the firmware printed before it comes before it.
+    flushSerial();
+    useSimulatorStore.setState((s) => ({
+      boards: s.boards.map((b) =>
+        b.id === boardId ? { ...b, serialOutput: b.serialOutput + line } : b,
+      ),
+      ...(s.activeBoardId === boardId ? { serialOutput: s.serialOutput + line } : {}),
+    }));
+  }
+  emitSimulatorNote(boardId, { kind, text });
 }
 
 // ── Store ─────────────────────────────────────────────────────────────────
@@ -2437,12 +2498,11 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
   function makeRunRefusedHandler(
     id: string,
     boardKind: BoardKind,
-    serialCallback: (ch: string) => void,
     disconnect: () => void,
   ): (message: string, code?: string) => void {
     return (message: string, code?: string) => {
       console.error(`[${boardKind}:${id}] ${message}`);
-      serialCallback(`\r\n[Velxio] ${message}\r\n`);
+      appendSimulatorNote(id, message, 'error');
       set((s) => {
         const boards = s.boards.map((b) => (b.id === id ? { ...b, running: false } : b));
         const isActive = s.activeBoardId === id;
@@ -2485,9 +2545,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         serialCallback(ch);
         // Cross-board routing now handled by Interconnect (see bind below).
       };
-      bridge.onError = makeRunRefusedHandler(id, boardKind, serialCallback, () =>
-        bridge.disconnect(),
-      );
+      bridge.onError = makeRunRefusedHandler(id, boardKind, () => bridge.disconnect());
       bridge.onPinChange = (gpioPin, state) => {
         // Feed the guest's GPIO writes into this board's PinManager so they
         // reach wired components and the SPICE solver (the LED brightness
@@ -2598,19 +2656,20 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       const engine = createStm32Engine(id, boardKind);
       if (engine) {
         wireEsp32Board(id, boardKind, pm, engine, stm32BridgeMap as unknown as Map<string, Esp32Bridge>);
-        engine.onError = makeRunRefusedHandler(id, boardKind, serialCallback, () =>
-          engine.disconnect(),
-        );
-        // The crash notice of wireEsp32Board is about an ESP32.
-        engine.onCrash = (data) =>
-          serialCallback(`\r\n[Velxio] ${String(data['message'] ?? 'The firmware crashed.')}\r\n`);
+        engine.onError = makeRunRefusedHandler(id, boardKind, () => engine.disconnect());
+        // The crash notice of wireEsp32Board is about an ESP32. The engine
+        // said the fault when it happened (onNote); this is the firmware's
+        // end, after the last it printed.
+        engine.onCrash = (data) => {
+          flushSerial();
+          const text = String(data['message'] ?? 'The firmware crashed.');
+          emitSimulatorNote(id, { kind: 'crash', text });
+        };
         return;
       }
       const bridge = new Stm32Bridge(id, boardKind);
       bridge.onSerialData = serialCallback;
-      bridge.onError = makeRunRefusedHandler(id, boardKind, serialCallback, () =>
-        bridge.disconnect(),
-      );
+      bridge.onError = makeRunRefusedHandler(id, boardKind, () => bridge.disconnect());
       bridge.onPinChange = (gpioPin, state) => {
         const boardPm = pinManagerMap.get(id);
         if (boardPm) boardPm.triggerPinChange(gpioPin, state, 'mcu');
@@ -2742,14 +2801,15 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
     // UART0 only, as in setBoardType: a bridge that names another UART is
     // talking to a peripheral on the header, not to the console. A bridge
     // whose board has its console on another UART says which one it is, and
-    // its UART0 may be such a peripheral's. What names no UART is a line of
-    // Velxio's own.
+    // its UART0 may be such a peripheral's. What names no UART comes from the
+    // one console the board has.
     const consoleOf = bridge as unknown as { isConsoleUart?: (uart: number) => boolean };
     const serialCallback = (ch: string, uart?: number) => {
       const shown = uart === undefined || (consoleOf.isConsoleUart?.(uart) ?? uart === 0);
       if (shown) appendSerial(id, ch);
     };
     bridge.onSerialData = serialCallback;
+    bridge.onNote = (text) => appendSimulatorNote(id, text);
     bridge.onError = (message: string) => {
       // Surface backend/worker errors in the Serial Monitor so the user sees
       // a clear reason instead of a board that silently never boots. The
@@ -2758,7 +2818,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // here rather than crashing cryptically. Stop "running" and pop the
       // monitor open so the note is visible immediately.
       console.error(`[esp32:${id}] ${message}`);
-      serialCallback(`\r\n[Velxio] ${message}\r\n`);
+      appendSimulatorNote(id, message, 'error');
       set((s) => {
         const boards = s.boards.map((b) => (b.id === id ? { ...b, running: false } : b));
         const isActive = s.activeBoardId === id;
@@ -4524,12 +4584,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // A kind this build does not know has no simulation behind it (addBoard,
       // velxio/velxio-prod#209): say why nothing starts, before any gate.
       if (!isKnownBoardKind(board.boardKind)) {
-        const refuse = makeRunRefusedHandler(
-          boardId,
-          board.boardKind,
-          (ch) => appendSerial(boardId, ch),
-          () => {},
-        );
+        const refuse = makeRunRefusedHandler(boardId, board.boardKind, () => {});
         refuse(
           areProBoardsSettled()
             ? `The board "${board.boardKind}" is not available in this build of Velxio, so it cannot run.`
@@ -4693,44 +4748,19 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
           // compiler's Arduino path did not until #260. Neither is authoritative
           // alone, and an OR cannot be talked out of a true by a stale or
           // narrower false — which is the direction that used to hurt.
-          const editorState = useEditorStore.getState();
-          const rawFiles = editorState.fileGroups[board.activeFileGroupId];
-          const boardFiles = rawFiles && rawFiles.length > 0 ? rawFiles : editorState.files;
+          //
           // Shared with loadMicroPythonProgram's stub decision so the two
           // cannot disagree about whether this sketch wants WiFi.
-          const hasWifi = (board.hasWifi ?? false) || sketchUsesWifi(boardFiles);
+          const hasWifi = (board.hasWifi ?? false) || sketchUsesWifi(sketchFiles(board));
           esp32Bridge.wifiEnabled = hasWifi;
 
-          // microSD: the BOARD's own slot gets its image here, because it has
-          // no component on the canvas to carry one. A card the user dropped
-          // on the canvas builds its own image in the part and reaches its bus
-          // through its own wires, so nothing about it belongs on the bridge.
-          //
-          // Until F4 this also shipped the image to the QEMU worker (`sd_card`
-          // in the start config) so a Python card of its own could serve it -
-          // a third hand-kept copy of the SD protocol. It does not any more:
-          // the slot is a device of the bus fabric like everything else and
-          // travels in the bus map, where ONE portable model answers beside
-          // the guest (project board-buses-2026-09, D-004).
-          const sdCard = components.find((c) => c.metadataId === 'microsd-card');
-          const builtInSd = getProBoard(board.boardKind)?.builtInSd;
-          if (builtInSd !== undefined) {
-            try {
-              // Uploads come from the card component when one is on the
-              // canvas, else from the BOARD's own slot (board.sdFiles - the
-              // XIAO Sense pattern, same panel, persisted on the board).
-              const uploaded = sdCard
-                ? decodeSdFiles(sdCard.properties.sdFiles)
-                : decodeSdFiles(board.sdFiles);
-              const image = buildProjectSdImage(useEditorStore.getState().files, uploaded);
-              esp32Bridge.sdImageB64 = bytesToB64(image);
-            } catch (e) {
-              console.warn('[microsd] SD image build failed:', e);
-              esp32Bridge.sdImageB64 = undefined;
-            }
-          } else {
-            esp32Bridge.sdImageB64 = undefined;
-          }
+          // microSD: until F4 this also shipped the image to the QEMU worker
+          // (`sd_card` in the start config) so a Python card of its own could
+          // serve it - a third hand-kept copy of the SD protocol. It does not
+          // any more: the slot is a device of the bus fabric like everything
+          // else and travels in the bus map, where ONE portable model answers
+          // beside the guest (project board-buses-2026-09, D-004).
+          esp32Bridge.sdImage = builtInSdImage(board);
           // The slot only reaches the bus through the shim, which owns the
           // card object the panel lists and the model the worker runs.
           (
@@ -4775,6 +4805,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
             sensors.push(props);
           }
           stm32Bridge.setSensors(sensors);
+          stm32Bridge.sdImage = builtInSdImage(board);
 
           if (!stm32Bridge.hasFirmware() && board.compiledProgram) {
             stm32Bridge.loadFirmware(board.compiledProgram);
@@ -4786,7 +4817,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         if (!rpSim) {
           // A board the overlay registered without a simulator (createSimulator
           // returns none rather than an Uno's): nothing would run.
-          makeRunRefusedHandler(boardId, board.boardKind, (ch) => appendSerial(boardId, ch), () => {})(
+          makeRunRefusedHandler(boardId, board.boardKind, () => {})(
             `The board "${board.boardKind}" has no simulator in this build of Velxio, so it cannot run.`,
             'board_no_simulator',
           );
@@ -4809,10 +4840,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
             })
           | null;
         if (typeof pioSim?.getPioPeripheral === 'function') {
-          const editorState = useEditorStore.getState();
-          const rawFiles = editorState.fileGroups[board.activeFileGroupId];
-          const boardFiles = rawFiles && rawFiles.length > 0 ? rawFiles : editorState.files;
-          pioSim.getPioPeripheral()?.onSimulationStart?.(boardFiles);
+          pioSim.getPioPeripheral()?.onSimulationStart?.(sketchFiles(board));
         }
       }
 
