@@ -5,9 +5,11 @@
  * - AVR boards expect Intel HEX text
  * - RP2040 boards expect base64-encoded raw binary
  * - ESP32 boards expect base64-encoded binary (merged flash image or raw app)
+ * - STM32 boards take an ELF whole, in base64, as a compile leaves it
  */
 
-import type { BoardKind } from '../types/board';
+import { BOARD_KIND_FQBN, isStm32BoardKind, type BoardKind } from '../types/board';
+import { esp32ChipOf } from '../types/boardOptions';
 
 // ── Format detection ─────────────────────────────────────────────────────────
 
@@ -90,13 +92,59 @@ export function detectArchitectureFromElf(bytes: Uint8Array): ElfInfo | null {
   return { machine, is32bit, isLittleEndian, suggestedBoard, architectureName };
 }
 
+/** The processor an Arduino core builds for, by the core's architecture (the second field of an FQBN). */
+const CORE_MACHINES: Record<string, number> = {
+  avr: EM_AVR,
+  nrf52: EM_ARM,
+  nrf54l15clean: EM_ARM,
+  renesas_uno: EM_ARM,
+  rp2040: EM_ARM,
+  samd: EM_ARM,
+  silabs: EM_ARM,
+  stm32: EM_ARM,
+};
+
+/** Of the rp2040 core's boards, the ones with a RP2350 have cores of both kinds, and their FQBN names one. */
+const HAS_BOTH_KINDS = /:arch=/;
+
+/** Whether an ELF is for the kind of processor the board has. A board nothing here knows takes any. */
+export function elfFitsBoard(elf: ElfInfo, boardKind: BoardKind): boolean {
+  const esp32 = esp32ChipOf(boardKind);
+  if (esp32) {
+    return elf.machine === (esp32 === 'esp32' || esp32 === 'esp32-s3' ? EM_XTENSA : EM_RISCV);
+  }
+  const fqbn = BOARD_KIND_FQBN[boardKind] ?? '';
+  const machine = CORE_MACHINES[fqbn.split(':')[1] ?? ''];
+  if (machine === undefined || elf.machine === machine) return true;
+  return elf.machine === EM_RISCV && HAS_BOTH_KINDS.test(fqbn);
+}
+
 // ── ELF program extraction ───────────────────────────────────────────────────
 
+/** A piece of a program and the physical address it goes to. */
+interface LoadSegment {
+  paddr: number;
+  data: Uint8Array;
+}
+
+/** The size of the header an ELF32 file starts with. */
+const ELF32_HEADER = 52;
+
+/** Where the flash ends in the ELF files of avr-gcc: the RAM, the EEPROM and the fuses come after it. */
+const AVR_FLASH_END = 0x800000;
+
 /**
- * Extract loadable (PT_LOAD) segments from a 32-bit ELF file.
- * Returns a flat binary image starting at the lowest physical address.
+ * The loadable (PT_LOAD) segments of a 32-bit ELF file, by address. Throws, with
+ * the reason, for a file that is no such ELF and for one that is not whole.
  */
-export function extractLoadSegmentsFromElf(bytes: Uint8Array): Uint8Array {
+function loadSegmentsOf(bytes: Uint8Array): LoadSegment[] {
+  if (ELF_MAGIC.some((byte, i) => bytes[i] !== byte)) {
+    throw new Error('This is not an ELF file');
+  }
+  if (bytes.length < ELF32_HEADER) {
+    throw new Error('The ELF file is cut short: its header is not whole');
+  }
+
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const is32bit = bytes[4] === 1;
   const isLE = bytes[5] === 1;
@@ -119,11 +167,13 @@ export function extractLoadSegmentsFromElf(bytes: Uint8Array): Uint8Array {
 
   // Collect PT_LOAD segments
   const PT_LOAD = 1;
-  const segments: { paddr: number; data: Uint8Array }[] = [];
+  const segments: LoadSegment[] = [];
 
   for (let i = 0; i < e_phnum; i++) {
     const phOff = e_phoff + i * e_phentsize;
-    if (phOff + e_phentsize > bytes.length) break;
+    if (phOff + e_phentsize > bytes.length) {
+      throw new Error('The ELF file is cut short: its program headers are not whole');
+    }
 
     const p_type = u32(phOff);
     if (p_type !== PT_LOAD) continue;
@@ -147,8 +197,11 @@ export function extractLoadSegmentsFromElf(bytes: Uint8Array): Uint8Array {
     throw new Error('No loadable segments found in ELF file');
   }
 
-  // Sort by physical address and create flat binary
-  segments.sort((a, b) => a.paddr - b.paddr);
+  return segments.sort((a, b) => a.paddr - b.paddr);
+}
+
+/** A program's segments in one image, from its lowest physical address on. */
+function flatImage(segments: LoadSegment[]): Uint8Array {
   const baseAddr = segments[0].paddr;
   const lastSeg = segments[segments.length - 1];
   const totalSize = lastSeg.paddr - baseAddr + lastSeg.data.length;
@@ -161,7 +214,23 @@ export function extractLoadSegmentsFromElf(bytes: Uint8Array): Uint8Array {
   return result;
 }
 
+/**
+ * Extract loadable (PT_LOAD) segments from a 32-bit ELF file.
+ * Returns a flat binary image starting at the lowest physical address.
+ */
+export function extractLoadSegmentsFromElf(bytes: Uint8Array): Uint8Array {
+  return flatImage(loadSegmentsOf(bytes));
+}
+
 // ── Binary ↔ Intel HEX conversion ───────────────────────────────────────────
+
+/** One line of an Intel HEX file. */
+function hexRecord(type: number, address: number, data: ArrayLike<number>): string {
+  const bytes = [data.length, (address >> 8) & 0xff, address & 0xff, type, ...Array.from(data)];
+  // Two's complement checksum
+  bytes.push(-bytes.reduce((sum, b) => sum + b, 0) & 0xff);
+  return ':' + bytes.map((b) => b.toString(16).padStart(2, '0').toUpperCase()).join('');
+}
 
 /** Convert a flat binary to Intel HEX text format (16 bytes per data record). */
 export function binaryToIntelHex(data: Uint8Array): string {
@@ -169,30 +238,14 @@ export function binaryToIntelHex(data: Uint8Array): string {
   const BYTES_PER_LINE = 16;
 
   for (let addr = 0; addr < data.length; addr += BYTES_PER_LINE) {
-    const count = Math.min(BYTES_PER_LINE, data.length - addr);
-    let line = ':';
-
-    // Byte count
-    line += count.toString(16).padStart(2, '0').toUpperCase();
-    // Address (16-bit)
-    line += (addr & 0xffff).toString(16).padStart(4, '0').toUpperCase();
-    // Record type 0x00 = data
-    line += '00';
-
-    let checksum = count + ((addr >> 8) & 0xff) + (addr & 0xff) + 0x00;
-    for (let i = 0; i < count; i++) {
-      const b = data[addr + i];
-      line += b.toString(16).padStart(2, '0').toUpperCase();
-      checksum += b;
+    // A data record has the low 16 bits of its address: the others go before each next 64 KB.
+    if (addr > 0 && (addr & 0xffff) === 0) {
+      lines.push(hexRecord(0x04, 0, [(addr >>> 24) & 0xff, (addr >>> 16) & 0xff]));
     }
-
-    // Two's complement checksum
-    line += ((~checksum + 1) & 0xff).toString(16).padStart(2, '0').toUpperCase();
-    lines.push(line);
+    lines.push(hexRecord(0x00, addr, data.subarray(addr, addr + BYTES_PER_LINE)));
   }
 
-  // EOF record
-  lines.push(':00000001FF');
+  lines.push(hexRecord(0x01, 0, []));
   return lines.join('\n');
 }
 
@@ -287,16 +340,26 @@ export async function readFirmwareFile(
       elfInfo = detectArchitectureFromElf(bytes);
       const archName = elfInfo?.architectureName ?? 'unknown';
 
-      // Extract loadable segments
-      const loadData = extractLoadSegmentsFromElf(bytes);
+      // Every board refuses a file that is not whole, here, where the user reads why.
+      const segments = loadSegmentsOf(bytes);
+
+      if (isStm32BoardKind(boardKind)) {
+        // Its segments say where in the flash each part goes, which the flat
+        // image below does not: a program linked behind a bootloader would
+        // run from the wrong place.
+        program = arrayBufferToBase64(buffer);
+        message = `Loaded ELF firmware (${archName}, ${(file.size / 1024).toFixed(1)} KB)`;
+        break;
+      }
 
       if (isAvrBoard(boardKind)) {
-        // AVR needs Intel HEX text
-        program = binaryToIntelHex(loadData);
+        // AVR needs Intel HEX text, of what goes to the flash
+        const flash = segments.filter((segment) => segment.paddr < AVR_FLASH_END);
+        program = binaryToIntelHex(flatImage(flash.length > 0 ? flash : segments));
         message = `Loaded ELF firmware (${archName}, ${(file.size / 1024).toFixed(1)} KB) → Intel HEX`;
       } else {
         // RP2040/ESP32 need base64 binary
-        program = arrayBufferToBase64(loadData.buffer);
+        program = arrayBufferToBase64(flatImage(segments).buffer);
         message = `Loaded ELF firmware (${archName}, ${(file.size / 1024).toFixed(1)} KB) → binary`;
       }
       break;
