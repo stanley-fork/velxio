@@ -31,6 +31,7 @@ import {
   type BoardLedVisuals,
   type OnboardLed,
 } from '../types/board';
+import { OWN_SEED_FILES } from './ownBoardSeeds';
 
 /** Structural contract for an overlay-provided in-browser board simulator.
  *  Mirrors the surface the store already uses on RP2040Simulator — the store
@@ -502,7 +503,7 @@ export function getBoardSeedFiles(
   kind: string,
   mode: 'arduino' | 'micropython' | 'espidf' | 'python',
 ): Array<{ name: string; content: string }> | undefined {
-  const files = registry.get(kind)?.defaultFiles?.[mode];
+  const files = (registry.get(kind)?.defaultFiles ?? OWN_SEED_FILES[kind])?.[mode];
   return files && files.length ? files : undefined;
 }
 

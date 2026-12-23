@@ -87,6 +87,7 @@ import {
   snapToNearest,
 } from '../../utils/wireHitDetection';
 import { useIsCoarsePointer } from '../../utils/useTouchDevice';
+import { isRestOfDoubleClick, type ClickedPin, type PinClick } from '../../utils/wireStartPin';
 import type { ComponentMetadata } from '../../types/component-metadata';
 import type { BoardKind, BoardInstance } from '../../types/board';
 import { BOARD_KIND_FQBN, boardDisplayName } from '../../types/board';
@@ -2698,10 +2699,18 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Wire creation via pin clicks
-  const handlePinClick = (componentId: string, pinName: string, x: number, y: number) => {
+  // The pin clicked last, while no press elsewhere came after it.
+  const lastPinClickRef = useRef<ClickedPin | null>(null);
+
+  // Wire creation via pin clicks. No `click` for a pin picked from a list,
+  // which is never the rest of a double click: the list closes at the first.
+  const handlePinClick = (componentId: string, pinName: string, x: number, y: number, click?: PinClick) => {
     // No making connections while the simulation runs — interact-only.
     if (interactionRunningRef.current) return;
+    // The rest of a double click changes nothing: what the first one did stands.
+    const before = lastPinClickRef.current;
+    if (before && click && isRestOfDoubleClick(before, { componentId, pinName }, click)) return;
+    lastPinClickRef.current = { componentId, pinName, timeStamp: click?.timeStamp ?? -Infinity };
     // Close property dialog when starting wire creation
     if (showPropertyDialog) {
       setShowPropertyDialog(false);
@@ -2749,23 +2758,25 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
 
     if (wireInProgress) {
       // Finish wire: the store atomically appends the new wire and clears
-      // `wireInProgress`. Once that's done, we look up the wire it just
-      // created and push a CanvasCommand with applyNow:false (state is
-      // already at the post-add state). Undo removes the wire; redo re-adds.
-      finishWireCreation({ componentId, pinName, x, y });
-      trackCreateWire();
-      const wires = useSimulatorStore.getState().wires;
-      const created = wires[wires.length - 1];
-      if (created) {
-        useSimulatorStore.getState().pushCommand(
-          {
-            description: 'Add wire',
-            execute: () => useSimulatorStore.getState().addWire(created),
-            undo: () => useSimulatorStore.getState().removeWire(created.id),
-          },
-          { applyNow: false },
-        );
+      // `wireInProgress`. It answers the wire it made, for a CanvasCommand
+      // with applyNow:false (state is already at the post-add state). Undo
+      // removes the wire; redo re-adds.
+      const created = finishWireCreation({ componentId, pinName, x, y });
+      if (!created) {
+        // The pin the wire starts from: no wire, and the one in the hand is
+        // put down there.
+        cancelWireCreation();
+        return;
       }
+      trackCreateWire();
+      useSimulatorStore.getState().pushCommand(
+        {
+          description: 'Add wire',
+          execute: () => useSimulatorStore.getState().addWire(created),
+          undo: () => useSimulatorStore.getState().removeWire(created.id),
+        },
+        { applyNow: false },
+      );
     } else {
       // Start wire: rails mandate red (+) / black (−); other breadboard
       // holes pick a random jumper color (like a real jumper kit — a board
@@ -3535,6 +3546,9 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
           tabIndex={0}
           onFocus={() => setEditingPane('circuit')}
           onMouseDownCapture={(event) => {
+            // A press beside the pins: a click on a pin right after it is that
+            // pin's first one, whatever the browser's count says.
+            if (!(event.target as Element).closest('[data-pin-overlay]')) lastPinClickRef.current = null;
             // Parts and drag handles can stop the mouse event before it
             // reaches the canvas, so focus it here, in capture. Not when
             // what was pressed takes focus itself (a control, or a part with
@@ -3835,7 +3849,7 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
           {/* Wire creation mode banner — visible on both desktop and mobile */}
           {wireInProgress && (
             <WireModeBanner
-              message="Tap a pin to connect — tap canvas for waypoints"
+              message={t('editor.canvas.wireInHand')}
               onCancel={() => cancelWireCreation()}
             />
           )}
@@ -3981,7 +3995,9 @@ export const SimulatorCanvas = ({ headerSlot }: SimulatorCanvasProps = {}) => {
             const meta = c ? registry.getById(c.metadataId) : null;
             if (meta) title = meta.name;
           }
-          const subtitle = wireInProgress ? 'Tap a pin to connect' : 'Tap a pin to start a wire';
+          const subtitle = wireInProgress
+            ? t('editor.componentProps.tapToConnect')
+            : t('editor.componentProps.tapToWire');
           // Rotate is only meaningful for components (boards have no rotation).
           const handlePickerRotate =
             pinPicker.kind === 'component'

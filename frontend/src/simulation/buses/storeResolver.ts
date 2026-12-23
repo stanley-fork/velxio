@@ -8,6 +8,7 @@ import { boardPadsAcrossResistors, traceBoardGpio, traceDetailed, type TraceStat
 import { SYNTHETIC_CHIP_PIN_BASE } from '../customChips/syntheticPins';
 import { boardDisplayName } from '../../types/board';
 import { boardPinToNumber } from '../../utils/boardPinMapping';
+import { padsJoined } from './padsJoined';
 import type { NetResolver, PinRef, ResolvedPin } from './types';
 
 /** Ground or supply, from a board pad name. Anything else (RESET, EN) is neither. */
@@ -146,5 +147,6 @@ export function createStoreNetResolver(readState: () => TraceState): NetResolver
     running(boardId: string): boolean {
       return getState().boards.find((b) => b.id === boardId)?.running === true;
     },
+    joined: (boardId, a, b) => padsJoined(getState(), boardId, a, b),
   };
 }

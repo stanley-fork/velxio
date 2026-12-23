@@ -62,6 +62,7 @@ import {
   previewElbow,
 } from '../utils/wireUtils';
 import { computeWireSplit } from '../utils/wireSplit';
+import { isSamePin } from '../utils/wireStartPin';
 import { generateUUID } from '../utils/uuid';
 import {
   routeAroundObstacles,
@@ -2139,7 +2140,12 @@ interface SimulatorState {
   updateWireInProgress: (x: number, y: number) => void;
   addWireWaypoint: (x: number, y: number) => void;
   setWireInProgressColor: (color: string) => void;
-  finishWireCreation: (endpoint: WireEndpoint) => void;
+  /**
+   * End the wire in the hand on `endpoint`. Answers the wire it made, or null
+   * when it made none: no wire in the hand, or an end on the pin it starts from
+   * (utils/wireStartPin), which leaves the wire in the hand as it was.
+   */
+  finishWireCreation: (endpoint: WireEndpoint) => Wire | null;
   cancelWireCreation: () => void;
   updateWirePositions: (componentId: string) => void;
   recalculateAllWirePositions: () => void;
@@ -3337,11 +3343,17 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       // here — the editor's family default is an LED_BUILTIN blink / an
       // RPi.GPIO script, neither of which runs on such a board, so the very
       // first Run on a freshly placed board would fail. QEMU-Linux boards seed
-      // their guest script ('python'); everything else starts in Arduino mode.
-      const seedMode = isPiBoardKind(boardKind) ? 'python' : 'arduino';
+      // their guest script ('python'); the rest start in the language the board
+      // was given above. An ESP32-C5 opened in MicroPython with the Arduino
+      // blink in a sketch.ino, which nothing builds for it.
+      const seedMode = isPiBoardKind(boardKind) ? 'python' : seededLanguage;
       useEditorStore
         .getState()
-        .createFileGroup(`group-${id}`, getBoardSeedFiles(boardKind, seedMode));
+        .createFileGroup(
+          `group-${id}`,
+          getBoardSeedFiles(boardKind, seedMode) ?? seededLanguage,
+          boardKind,
+        );
       // The seed sketch includes the board's vendor library, so declare it in
       // the board's manifest (= the compile resolution scope) right away.
       const seedLibs = getProBoard(boardKind)?.defaultLibraries;
@@ -4572,7 +4584,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
         board.boardKind,
         mode === 'micropython' || mode === 'espidf' ? mode : 'arduino',
       );
-      editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode);
+      editorStore.createFileGroup(board.activeFileGroupId, modeSeed ?? mode, board.boardKind);
       editorStore.setActiveGroup(board.activeFileGroupId);
     },
 
@@ -5859,8 +5871,9 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
 
     finishWireCreation: (endpoint) => {
       const state = get();
-      if (!state.wireInProgress) return;
+      if (!state.wireInProgress) return null;
       const { startEndpoint, waypoints, color } = state.wireInProgress;
+      if (isSamePin(startEndpoint, endpoint)) return null;
 
       // Finish wire: auto-detect color from pin name
       const finalColor = color === DEFAULT_WIRE_COLOR ? autoWireColor(endpoint.pinName) : color;
@@ -5908,6 +5921,7 @@ export const useSimulatorStore = create<SimulatorState>((set, get) => {
       };
       routedFrom.set(newWire.id, endsKey(newWire));
       set((state) => ({ wires: [...state.wires, newWire], wireInProgress: null }));
+      return newWire;
     },
 
     cancelWireCreation: () => set({ wireInProgress: null }),

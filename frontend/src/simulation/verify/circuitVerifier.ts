@@ -52,6 +52,7 @@ import { isRatedResistor, resistorPowerRating } from '../parts/resistorRating';
 import { RGB_LED_CHANNELS, rgbLedSenseKey, rgbLedSenseSource } from '../rgbLed';
 import { SEVEN_SEGMENT_PINS, sevenSegmentDigits, sevenSegmentSenseKey, sevenSegmentWiredDigits } from '../benchParts';
 import { gpioOverVoltages, wiredPinsByPart } from './gpioOverVoltage';
+import { reversedSupplyWarnings, type PowerPinsLookup } from './reversedSupply';
 import { readTransistor, transistorFindings, type RatingsLookup } from './transistorStress';
 import { BOARD_KIND_LABELS } from '../../types/board';
 import type { BoardKind } from '../../types/board';
@@ -151,6 +152,8 @@ export interface VerifierConfig {
    * it, a socket pad joins nothing but its wires.
    */
   socketSeatedPad?: (componentId: string, pinName: string) => boolean;
+  /** The supply and ground pins of a part (partPowerPins); absent, how a part is fed is not checked. */
+  powerPinsOf?: PowerPinsLookup;
 }
 
 
@@ -398,6 +401,9 @@ export async function verifyCircuit(
   // Same placement as the line gaps above, for the same reason: pure wiring,
   // reported even when the netlist cannot be built.
   warnings.push(...piBusPinWarnings(input));
+
+  // ── Parts fed the wrong way round (no solve) ──────────────────────────
+  warnings.push(...reversedSupplyWarnings(input, config.powerPinsOf));
 
   // Reported BEFORE the netlist is built, on purpose. This loop reads nothing
   // but input.components, and buildNetlist throws on a canvas the emitter
